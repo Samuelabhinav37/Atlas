@@ -272,8 +272,16 @@ async def evaluate_action(req: EvaluateToolRequest, user: UserIdentity = Depends
 
 
 @app.get("/v1/auth/step-up/pending")
-async def list_pending_step_up():
-    """List active pending Human-In-The-Loop approval challenges."""
+async def list_pending_step_up(approver: UserIdentity = Depends(require_step_up_approver)):
+    """List active pending Human-In-The-Loop approval challenges.
+
+    Requires the same step_up:approve (or admin:all) scope as approving/rejecting a
+    challenge -- pending challenges expose raw tool arguments (e.g. an execute_payment
+    amount and recipient), so only a caller who could actually act on one has a
+    legitimate reason to see the list. Previously this route had no auth dependency
+    at all, letting any unauthenticated caller dump every pending challenge across
+    every user and tenant.
+    """
     pending = step_up_manager.get_pending_challenges()
     return {"pending_challenges": [vars(c) for c in pending]}
 
@@ -845,7 +853,9 @@ async def serve_dashboard(user: UserIdentity = Depends(get_verified_user)):
             }
 
             // 2. Fetch Pending Step-Up Challenges
-            const chlRes = await fetch('/v1/auth/step-up/pending');
+            const chlRes = await fetch('/v1/auth/step-up/pending', {
+                headers: { 'Authorization': 'Bearer ' + ATLAS_DASHBOARD_TOKEN }
+            });
             const chlData = await chlRes.json();
             const hitlContainer = document.getElementById('hitl-container');
             const hitlList = document.getElementById('pending-challenges-list');

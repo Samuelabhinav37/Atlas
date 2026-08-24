@@ -136,6 +136,38 @@ def test_step_up_approved_challenge_does_not_transfer_to_different_arguments():
     assert resp.json()["allowed"] is False
 
 
+def test_step_up_pending_rejects_missing_token():
+    """Regression: /v1/auth/step-up/pending had no auth dependency at all, letting
+    any unauthenticated caller dump every pending challenge's tool name and raw
+    arguments (e.g. an execute_payment amount and recipient) across every user
+    and tenant."""
+    resp = client.get("/v1/auth/step-up/pending")
+    assert resp.status_code in (401, 403)
+
+
+def test_step_up_pending_rejects_caller_without_approver_scope():
+    token = issue_user_token(user_id="finance_user_3", scopes=["execute_payment:execute"])
+    resp = client.get("/v1/auth/step-up/pending", headers=_auth(token))
+    assert resp.status_code == 403
+
+
+def test_step_up_pending_returns_challenges_for_approver():
+    trigger_token = issue_user_token(user_id="finance_user_4", scopes=["execute_payment:execute"])
+    pending_body = {
+        **_PAYMENT_BODY,
+        "session": {"session_id": "sess_pending_test"},
+    }
+    eval_resp = client.post("/v1/agent/evaluate", json=pending_body, headers=_auth(trigger_token))
+    challenge_id = eval_resp.json()["challenge_id"]
+    assert challenge_id
+
+    approver_token = issue_user_token(user_id="security_lead_2", scopes=["step_up:approve"])
+    resp = client.get("/v1/auth/step-up/pending", headers=_auth(approver_token))
+    assert resp.status_code == 200
+    challenge_ids = [c["challenge_id"] for c in resp.json()["pending_challenges"]]
+    assert challenge_id in challenge_ids
+
+
 def test_chat_completions_rejects_missing_token():
     resp = client.post(
         "/v1/chat/completions",
