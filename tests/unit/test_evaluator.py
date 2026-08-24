@@ -654,3 +654,63 @@ def test_allowed_public_url():
 
     assert decision.allowed is True
     assert decision.outcome == DecisionOutcome.ALLOW
+
+
+def test_step_limit_is_enforced_server_side_even_if_client_never_increments():
+    """Regression: the budget guard used to trust session.step_count from the
+    request, which a client (or a compromised/looping agent) could simply never
+    increment. The evaluator must track real invocations per session_id itself."""
+    evaluator = PolicyEvaluator()
+    user = UserIdentity(user_id="alice", scopes=["sql_query:execute"])
+    agent = AgentIdentity(agent_id="analyst_1", role="analyst")
+    session = SessionState(session_id="sess_loop")
+
+    for _ in range(15):
+        decision = evaluator.evaluate_tool_call(
+            user=user,
+            agent=agent,
+            tool="sql_query",
+            args={"query": "SELECT id FROM employees;"},
+            session=session,
+        )
+        assert decision.outcome == DecisionOutcome.ALLOW
+
+    decision = evaluator.evaluate_tool_call(
+        user=user,
+        agent=agent,
+        tool="sql_query",
+        args={"query": "SELECT id FROM employees;"},
+        session=session,
+    )
+    assert decision.allowed is False
+    assert decision.outcome == DecisionOutcome.DENY
+    assert decision.policy_name == "atlas.budget.step_limit"
+
+
+def test_step_limit_is_tracked_per_session_not_globally():
+    """A second session_id must not inherit or be blocked by another session's
+    step count -- the counter is keyed per session, not a single global counter."""
+    evaluator = PolicyEvaluator()
+    user = UserIdentity(user_id="alice", scopes=["sql_query:execute"])
+    agent = AgentIdentity(agent_id="analyst_1", role="analyst")
+    session_a = SessionState(session_id="sess_a")
+    session_b = SessionState(session_id="sess_b")
+
+    for _ in range(15):
+        evaluator.evaluate_tool_call(
+            user=user,
+            agent=agent,
+            tool="sql_query",
+            args={"query": "SELECT id FROM employees;"},
+            session=session_a,
+        )
+
+    decision = evaluator.evaluate_tool_call(
+        user=user,
+        agent=agent,
+        tool="sql_query",
+        args={"query": "SELECT id FROM employees;"},
+        session=session_b,
+    )
+    assert decision.allowed is True
+    assert decision.outcome == DecisionOutcome.ALLOW

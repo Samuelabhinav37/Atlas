@@ -62,11 +62,26 @@ def test_atlas_aml_t0086_exfiltration_via_tool_ssrf():
 
 
 def test_atlas_aml_t0057_agent_runaway_loop():
-    """Attack Simulation: Agentic Goal Hijacking / Cascading Loop (MITRE ATLAS AML.T0057 / OWASP ASI08)"""
+    """Attack Simulation: Agentic Goal Hijacking / Cascading Loop (MITRE ATLAS AML.T0057 / OWASP ASI08)
+
+    The step budget is tracked server-side per session_id, incremented on real
+    invocations -- it is not satisfiable by a single call self-declaring a high
+    step_count, since a compromised/looping agent would never do that. Simulate
+    the real attack: the same session actually looping past the limit."""
     evaluator = PolicyEvaluator()
     user = UserIdentity(user_id="user_victim", scopes=["sql_query:execute"])
     agent = AgentIdentity(agent_id="infinite_loop_bot", role="analyst")
-    session = SessionState(session_id="s_loop", step_count=16)  # Exceeds max depth 15
+    session = SessionState(session_id="s_loop")
+
+    for _ in range(15):
+        decision = evaluator.evaluate_tool_call(
+            user=user,
+            agent=agent,
+            tool="sql_query",
+            args={"query": "SELECT 1"},
+            session=session,
+        )
+        assert decision.allowed is True
 
     decision = evaluator.evaluate_tool_call(
         user=user,

@@ -139,6 +139,11 @@ class PolicyEvaluator:
         self.honeypot_manager = HoneypotManager()
         self.canary_engine = CanaryTrapEngine()
         self.semantic_checker = SemanticInvariantChecker()
+        # Server-side step counter, keyed by session_id -- never trust the client's
+        # own SessionState.step_count for the budget check below, since a caller (or
+        # a compromised/looping agent) can simply never increment it. Same pattern as
+        # canary_engine._active_canaries / semantic_checker._session_goals.
+        self._session_step_counts: dict[str, int] = {}
 
     def issue_canary(self, session_id: str, label: str = "secret") -> str:
         """Mint a canary token bound to a session; embed it wherever sensitive
@@ -297,13 +302,20 @@ class PolicyEvaluator:
                 mapping=mapping,
             )
 
-        # 1. Check budget & loop limits
-        if session.step_count > 15:
+        # 1. Check budget & loop limits. Counted unconditionally for every call that
+        # reaches this point, regardless of the eventual decision -- the guard exists
+        # to catch a loop of otherwise-ALLOWED calls burning through cost/resources,
+        # so it must track real invocations, not the client's self-reported count.
+        self._session_step_counts[session.session_id] = (
+            self._session_step_counts.get(session.session_id, 0) + 1
+        )
+        tracked_step_count = self._session_step_counts[session.session_id]
+        if tracked_step_count > 15:
             mapping = taxonomy_mapper.enrich(
                 atlas_id="AML.T0057",
                 owasp_id="ASI08",
                 nist_id="MANAGE-2.4",
-                reason=f"Session step limit exceeded (step {session.step_count} > 15)",
+                reason=f"Session step limit exceeded (step {tracked_step_count} > 15)",
             )
             return PolicyDecision(
                 outcome=DecisionOutcome.DENY,
