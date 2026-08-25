@@ -6,8 +6,9 @@
 [![Framework: OWASP Agentic](https://img.shields.io/badge/OWASP-Agentic_Top_10_2026-orange.svg)](https://owasp.org)
 [![Framework: NIST AI RMF](https://img.shields.io/badge/NIST-AI_RMF_/_CAISI-purple.svg)](https://www.nist.gov/caisi)
 
-> **The Missing Runtime Enforcement Layer for Autonomous AI Agents.**  
-> Sits inline in the live request and tool execution path of LLM agents to enforce least-privilege action authorization, neutralize indirect prompt injection & context poisoning, produce tamper-evident cryptographic audit receipts, and map every security event directly to MITRE ATLAS, OWASP Agentic Top 10, and NIST AI RMF controls.
+Atlas is a reference implementation of an inline security gateway for AI-agent requests and tool calls. It provides policy-based authorization, content inspection, tenant-aware audit records, and mappings to established AI security frameworks.
+
+> **Project status:** active development. Atlas demonstrates enforceable runtime controls, but production adoption still requires deployment-specific threat modeling, protected signing keys, external audit-log retention, and operational validation.
 
 ---
 
@@ -29,10 +30,10 @@ Atlas completes the enterprise AI and cloud security trilogy:
 
 ## Why Atlas? The Runtime Gap
 
-Every existing AI security framework describes, tests, or governs — but **none enforce anything at runtime**:
+Many AI security frameworks focus primarily on guidance, evaluation, or governance. Atlas explores how those requirements can be translated into runtime controls:
 * **NIST AI RMF & ISO 42001** tell you what to govern at rest.
 * **MITRE ATLAS & OWASP Agentic Top 10** catalog how multi-step agent attacks execute.
-* **Traditional Guardrails (NeMo, Llama Guard)** are simple text-in/text-out filters with **zero understanding of tool capabilities, RPC arguments, or delegated authority**.
+* **Content guardrails** typically focus on model inputs and outputs; Atlas additionally evaluates tool capabilities, structured arguments, and delegated authority.
 
 In February 2026, **NIST's CAISI launched the AI Agent Standards Initiative** specifically because of the critical absence of runtime authorization and verifiable agent identity. **Atlas is the open-source reference implementation of that runtime control plane.**
 
@@ -138,6 +139,11 @@ export ATLAS_JWT_SECRET="$(python -c 'import secrets; print(secrets.token_hex(32
 python -m atlas.cli serve --host 127.0.0.1 --port 8000
 # Open your browser: http://localhost:8000/dashboard
 ```
+`/v1/chat/completions` (Pattern A, a real reverse proxy to an upstream model) additionally
+needs `ATLAS_UPSTREAM_API_KEY` set to an API key for any OpenAI-compatible provider -- it's
+optional infrastructure only that one endpoint needs, so the gateway starts fine without it
+(that endpoint just returns 503 until it's set). Point at a non-OpenAI provider (Azure OpenAI,
+a self-hosted vLLM/Ollama server, etc) with `ATLAS_UPSTREAM_BASE_URL`.
 
 ### 3. Run the Adversarial Threat Benchmark Suite
 ```bash
