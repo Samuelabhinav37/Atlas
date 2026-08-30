@@ -46,5 +46,12 @@ Notable user-facing changes to Atlas will be recorded here. The project follows 
   `PolicyEvaluator.evaluate_tool_call` signature and every decision are unchanged
   — it is now a thin facade over the pipeline. First step of the
   universal-control-plane roadmap (`docs/RESEARCH_universal_control_plane.md`).
+- Shell-command AST inspection (`ShellASTInspector`) now runs as a
+  `PolicyPipeline` pre-stage (`atlas.engine.stages.shell.ShellASTStage`), ahead
+  of the RBAC/budget backend instead of after it. A shell call that is *both* an
+  unsafe command and blocked for another reason (missing scope, over budget,
+  denied tool, canary in args) now reports `atlas.shell.ast_execution_guard`
+  rather than the other policy name; every such case was already a DENY and
+  still is. Single-violation behaviour is unchanged.
 
 Historical development details remain available in the Git history and `docs/ENGINEERING_LOG.md`.

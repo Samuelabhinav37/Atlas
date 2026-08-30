@@ -28,6 +28,7 @@ from atlas.detectors.honeypots import HoneypotManager
 from atlas.detectors.semantic_invariant import SemanticInvariantChecker
 from atlas.engine.shell_inspector import ShellASTInspector
 from atlas.engine.sql_rewriter import SQLSecurityRewriter
+from atlas.engine.stages.shell import ShellASTStage
 from atlas.models import (
     AgentIdentity,
     DecisionOutcome,
@@ -371,12 +372,17 @@ class PolicyEvaluator:
         self._session_step_counts: dict[str, int] = {}
         self._principal_call_times: dict[str, deque[float]] = {}
 
-        # Milestone 1: the real evaluation path now runs through PolicyPipeline
-        # -> PolicyBackend. PR1 wires PythonRulesBackend, whose evaluate() calls
-        # straight back into self._evaluate_impl (the unchanged pre-refactor
-        # method body), so behaviour is identical and the seam is load-bearing.
-        # Later PRs move stages out of _evaluate_impl into the pipeline.
-        self._pipeline = PolicyPipeline(PythonRulesBackend(self))
+        # Milestone 1: the real evaluation path runs through PolicyPipeline
+        # -> pre-stages -> PolicyBackend. PR1 wired PythonRulesBackend (whose
+        # evaluate() calls self._evaluate_impl). PR2 lifts the shell-command AST
+        # inspector into a pre-stage that runs ahead of the backend; the rest of
+        # _evaluate_impl is still the pre-refactor rule body. Later PRs move the
+        # remaining argument inspectors + rewriter into pre-stages and the
+        # RBAC/budget rules into the backend.
+        self._pipeline = PolicyPipeline(
+            PythonRulesBackend(self),
+            pre_stages=[ShellASTStage(self.shell_inspector, classify_tool)],
+        )
 
     def issue_canary(self, session_id: str, label: str = "secret") -> str:
         """Mint a canary token bound to a session; embed it wherever sensitive
@@ -716,30 +722,14 @@ class PolicyEvaluator:
             )
 
         # 5. Specialized Tool AST & Parameter Guards
+        #
+        # Shell-command AST inspection (was branch "A" here) now runs as a
+        # PolicyPipeline pre-stage -- atlas.engine.stages.shell.ShellASTStage --
+        # so it is decided before this backend is reached. Milestone 1 / PR2.
         tool_class = classify_tool(tool)
 
-        # A. Shell Execution Tool (bashlex AST Inspection)
-        if tool_class == "shell":
-            raw_cmd = str(args.get("command", args.get("cmd", "")))
-            shell_res = self.shell_inspector.inspect(raw_cmd)
-
-            if not shell_res.is_safe:
-                mapping = taxonomy_mapper.enrich(
-                    atlas_id="AML.T0086",
-                    owasp_id="ASI05",
-                    nist_id="MANAGE-2.4",
-                    reason=f"Shell AST security violation: {shell_res.violation_reason}",
-                )
-                return PolicyDecision(
-                    outcome=DecisionOutcome.DENY,
-                    allowed=False,
-                    policy_name="atlas.shell.ast_execution_guard",
-                    reasons=[mapping.reason],
-                    mapping=mapping,
-                )
-
         # B. SQL Query Tool (AST parsing & Autonomous Hardening Rewriter)
-        elif tool_class == "sql":
+        if tool_class == "sql":
             raw_query = args.get("query", "")
             deob_query = self.deobfuscator.normalize(raw_query).normalized_text
             ast_info = self._parse_sql_ast(deob_query)
