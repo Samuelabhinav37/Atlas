@@ -62,5 +62,15 @@ Notable user-facing changes to Atlas will be recorded here. The project follows 
   than the other one; every such case was already a DENY and still is.
   Single-violation behaviour and taxonomy are unchanged. The SQL decoy-table
   honeypot stays with the SQL branch until that moves in a later change.
+- The RBAC / budget / goal-drift / step-up / SQL-AST+rewrite / unknown-tool
+  rule body moved from `PolicyEvaluator._evaluate_impl` into
+  `PythonRulesBackend` (`atlas.backends.python_rules`), the default
+  `PolicyBackend`. `classify_tool` and the `ATLAS_TOOL_TYPES` /
+  `ATLAS_UNKNOWN_TOOL_POLICY` reads moved to `atlas.engine.tool_classes`
+  (re-exported from `atlas.engine.evaluator`). `PolicyEvaluator` is now a
+  ~110-line facade: it wires the pipeline and keeps `issue_canary` /
+  `set_session_goal`. Swapping the backend changes only the RBAC/ABAC layer;
+  the pre-stage argument inspection still runs. No behaviour change; the
+  frozen `evaluate_tool_call` signature and every decision are unchanged.
 
 Historical development details remain available in the Git history and `docs/ENGINEERING_LOG.md`.

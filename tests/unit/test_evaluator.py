@@ -818,15 +818,30 @@ def test_sensitive_file_still_blocks_real_dotfile_variants():
         assert decision.allowed is False, path
 
 
+def _reload_policy_stack():
+    """Reload the tool-classification env reads and everything that binds them.
+
+    ATLAS_TOOL_TYPES / ATLAS_UNKNOWN_TOOL_POLICY are read at module import in
+    atlas.engine.tool_classes; the rule body in atlas.backends.python_rules and
+    the evaluator both bind those, so all three reload, innermost first.
+    """
+    import importlib
+
+    import atlas.backends.python_rules
+    import atlas.engine.evaluator as ev
+    import atlas.engine.tool_classes
+
+    importlib.reload(atlas.engine.tool_classes)
+    importlib.reload(atlas.backends.python_rules)
+    importlib.reload(ev)
+    return ev
+
+
 def test_unknown_tool_policy_deny_fails_closed(monkeypatch):
     """With ATLAS_UNKNOWN_TOOL_POLICY=deny, a tool Atlas has no inspector class
     for is denied rather than passing on the scope check alone."""
     monkeypatch.setenv("ATLAS_UNKNOWN_TOOL_POLICY", "deny")
-    import importlib
-
-    import atlas.engine.evaluator as ev
-
-    importlib.reload(ev)
+    ev = _reload_policy_stack()
     try:
         evaluator = ev.PolicyEvaluator()
         decision = evaluator.evaluate_tool_call(
@@ -840,16 +855,12 @@ def test_unknown_tool_policy_deny_fails_closed(monkeypatch):
         assert decision.policy_name == "atlas.authz.unknown_tool_denied"
     finally:
         monkeypatch.delenv("ATLAS_UNKNOWN_TOOL_POLICY", raising=False)
-        importlib.reload(ev)
+        _reload_policy_stack()
 
 
 def test_tool_type_override_routes_custom_name_to_sql_inspector(monkeypatch):
     monkeypatch.setenv("ATLAS_TOOL_TYPES", '{"run_report_query": "sql"}')
-    import importlib
-
-    import atlas.engine.evaluator as ev
-
-    importlib.reload(ev)
+    ev = _reload_policy_stack()
     try:
         evaluator = ev.PolicyEvaluator()
         decision = evaluator.evaluate_tool_call(
@@ -862,4 +873,4 @@ def test_tool_type_override_routes_custom_name_to_sql_inspector(monkeypatch):
         assert decision.allowed is False
     finally:
         monkeypatch.delenv("ATLAS_TOOL_TYPES", raising=False)
-        importlib.reload(ev)
+        _reload_policy_stack()
