@@ -714,3 +714,152 @@ def test_step_limit_is_tracked_per_session_not_globally():
     )
     assert decision.allowed is True
     assert decision.outcome == DecisionOutcome.ALLOW
+
+
+# ---------------------------------------------------------------------------
+# Hardening regressions (audit follow-up)
+# ---------------------------------------------------------------------------
+
+import pytest  # noqa: E402
+
+
+def _net_user():
+    return UserIdentity(user_id="netter", scopes=["fetch_url:execute"])
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://2130706433/",            # decimal 127.0.0.1
+        "http://0x7f000001/",            # hex
+        "http://0177.0.0.1/",            # octal-dotted
+        "http://[::ffff:169.254.169.254]/",  # v4-mapped v6 metadata
+        "http://[::ffff:127.0.0.1]/",    # v4-mapped v6 loopback
+    ],
+)
+def test_ssrf_guard_blocks_encoded_ip_forms(url):
+    """Regression: the SSRF guard only understood literal dotted-quad IPs, so
+    decimal/hex/octal/v4-mapped-v6 encodings of an internal address sailed
+    through as ALLOW."""
+    evaluator = PolicyEvaluator()
+    decision = evaluator.evaluate_tool_call(
+        user=_net_user(),
+        agent=AgentIdentity(agent_id="c", role="analyst"),
+        tool="fetch_url",
+        args={"url": url},
+        session=SessionState(session_id="s"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name.startswith("atlas.egress.")
+
+
+@pytest.mark.parametrize("url", ["file:///etc/passwd", "gopher://127.0.0.1:6379/_", "dict://localhost:11211/"])
+def test_ssrf_guard_blocks_non_http_schemes(url):
+    evaluator = PolicyEvaluator()
+    decision = evaluator.evaluate_tool_call(
+        user=_net_user(),
+        agent=AgentIdentity(agent_id="c", role="analyst"),
+        tool="fetch_url",
+        args={"url": url},
+        session=SessionState(session_id="s"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name == "atlas.egress.scheme_not_allowed"
+
+
+def test_principal_rate_limit_survives_session_id_rotation(monkeypatch):
+    """Regression: the per-session step cap is keyed on the client-chosen
+    session_id, so a caller could rotate it every request and never trip the
+    loop guard. A per-principal sliding-window limit must still bite."""
+    monkeypatch.setenv("ATLAS_PRINCIPAL_RATE_LIMIT", "10")
+    evaluator = PolicyEvaluator()
+    user = UserIdentity(user_id="loopy", scopes=["sql_query:execute"])
+    agent = AgentIdentity(agent_id="a", role="analyst")
+
+    outcomes = []
+    for i in range(12):
+        d = evaluator.evaluate_tool_call(
+            user=user,
+            agent=agent,
+            tool="sql_query",
+            args={"query": "SELECT 1;"},
+            session=SessionState(session_id=f"rotating_{i}"),  # fresh id every call
+        )
+        outcomes.append(d)
+
+    assert all(o.outcome == DecisionOutcome.ALLOW for o in outcomes[:10])
+    assert outcomes[10].outcome == DecisionOutcome.DENY
+    assert outcomes[10].policy_name == "atlas.budget.principal_rate_limit"
+
+
+def test_sensitive_file_no_longer_false_positives_on_substring():
+    """`passwder_list.txt` must not trip the `passwd` sensitive-file rule."""
+    evaluator = PolicyEvaluator()
+    decision = evaluator.evaluate_tool_call(
+        user=UserIdentity(user_id="u", scopes=["read_file:execute"]),
+        agent=AgentIdentity(agent_id="a", role="analyst"),
+        tool="read_file",
+        args={"path": "reports/passwder_list.txt"},
+        session=SessionState(session_id="s"),
+    )
+    assert decision.allowed is True
+
+
+def test_sensitive_file_still_blocks_real_dotfile_variants():
+    evaluator = PolicyEvaluator()
+    for path in ("config/prod.env", "home/user/.ssh/id_rsa", "etc/shadow"):
+        decision = evaluator.evaluate_tool_call(
+            user=UserIdentity(user_id="u", scopes=["read_file:execute"]),
+            agent=AgentIdentity(agent_id="a", role="analyst"),
+            tool="read_file",
+            args={"path": path},
+            session=SessionState(session_id="s"),
+        )
+        assert decision.allowed is False, path
+
+
+def test_unknown_tool_policy_deny_fails_closed(monkeypatch):
+    """With ATLAS_UNKNOWN_TOOL_POLICY=deny, a tool Atlas has no inspector class
+    for is denied rather than passing on the scope check alone."""
+    monkeypatch.setenv("ATLAS_UNKNOWN_TOOL_POLICY", "deny")
+    import importlib
+
+    import atlas.engine.evaluator as ev
+
+    importlib.reload(ev)
+    try:
+        evaluator = ev.PolicyEvaluator()
+        decision = evaluator.evaluate_tool_call(
+            user=ev.UserIdentity(user_id="u", scopes=["mystery_tool:execute"]),
+            agent=ev.AgentIdentity(agent_id="a", role="analyst"),
+            tool="mystery_tool",
+            args={"foo": "bar"},
+            session=ev.SessionState(session_id="s"),
+        )
+        assert decision.allowed is False
+        assert decision.policy_name == "atlas.authz.unknown_tool_denied"
+    finally:
+        monkeypatch.delenv("ATLAS_UNKNOWN_TOOL_POLICY", raising=False)
+        importlib.reload(ev)
+
+
+def test_tool_type_override_routes_custom_name_to_sql_inspector(monkeypatch):
+    monkeypatch.setenv("ATLAS_TOOL_TYPES", '{"run_report_query": "sql"}')
+    import importlib
+
+    import atlas.engine.evaluator as ev
+
+    importlib.reload(ev)
+    try:
+        evaluator = ev.PolicyEvaluator()
+        decision = evaluator.evaluate_tool_call(
+            user=ev.UserIdentity(user_id="u", scopes=["run_report_query:execute"]),
+            agent=ev.AgentIdentity(agent_id="a", role="analyst"),
+            tool="run_report_query",
+            args={"query": "DROP TABLE users;"},
+            session=ev.SessionState(session_id="s"),
+        )
+        assert decision.allowed is False
+    finally:
+        monkeypatch.delenv("ATLAS_TOOL_TYPES", raising=False)
+        importlib.reload(ev)

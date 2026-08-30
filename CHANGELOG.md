@@ -8,5 +8,33 @@ Notable user-facing changes to Atlas will be recorded here. The project follows 
 
 - Contribution and private security-reporting guidance.
 - Clearer documentation of development status and production requirements.
+- `/v1/chat/completions` is now a real OpenAI-compatible reverse proxy: upstream
+  call + PEP evaluation of every model-proposed `tool_call` (requires the
+  `chat:completions` scope and `ATLAS_UPSTREAM_API_KEY`).
+- Config knobs: `ATLAS_TOOL_TYPES`, `ATLAS_UNKNOWN_TOOL_POLICY`,
+  `ATLAS_SESSION_STEP_LIMIT`, `ATLAS_PRINCIPAL_RATE_LIMIT`,
+  `ATLAS_PRINCIPAL_RATE_WINDOW_SECONDS`, `ATLAS_MAX_REQUEST_BYTES`,
+  `ATLAS_JWT_AUDIENCE`, `ATLAS_AUDIT_LOG`.
+- `.dockerignore`.
+
+### Security
+
+- SSRF guard now normalizes decimal/hex/octal/IPv4-mapped-IPv6 IP encodings,
+  resolves DNS names and checks every resolved address, and denies non-`http(s)`
+  URL schemes.
+- Loop/budget control is keyed on the verified principal and backed by a
+  per-principal sliding-window rate limit, so rotating `session_id` no longer
+  bypasses it.
+- `/v1/audit/receipts` is scoped to the caller's tenant unless it holds
+  `admin:all` / `audit:read_all`.
+- Audit-ledger arguments are secret-redacted before they are hashed and written;
+  the ledger append is now safe across worker processes (file lock + tail
+  re-read); `verify_ledger` reports missing fields as tampering.
+- Tool→inspector mapping is configurable (`ATLAS_TOOL_TYPES`) with an optional
+  fail-closed policy for unmapped tool names.
+- Request bodies over `ATLAS_MAX_REQUEST_BYTES` are rejected; the de-obfuscator
+  truncates inputs over 64 KiB before regex/AST parsing.
+- Step-up approve/consume is atomic; JWTs carry and verify an `aud` claim;
+  sensitive-file matching is path-segment aware.
 
 Historical development details remain available in the Git history and `docs/ENGINEERING_LOG.md`.

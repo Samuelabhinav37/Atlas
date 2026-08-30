@@ -1,0 +1,30 @@
+# Keep the build context minimal and free of local state / secrets.
+.git
+.github
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.venv
+venv
+env
+ENV
+
+# Local runtime artifacts -- must never be baked into an image
+atlas_audit.jsonl
+atlas_audit.jsonl.checkpoint
+atlas_audit.jsonl.lock
+*.jsonl
+*.jsonl.checkpoint
+*.jsonl.lock
+.env
+.env.*
+*.key
+*.pem
+
+# Docs / tests aren't needed at runtime
+docs
+tests
+*.md
+!README.md

@@ -41,6 +41,7 @@ htmlcov/
 *.sqlite
 *.jsonl
 *.jsonl.checkpoint
+*.jsonl.lock
 
 # IDEs
 .vscode/

@@ -2,16 +2,80 @@
 Tamper-evident, hash-chained cryptographic audit ledger for AI agent decisions.
 """
 
+import contextlib
 import hashlib
 import hmac
 import json
 import os
 import secrets
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+from atlas.detectors.secret_scrubber import SecretScrubber
 from atlas.models import AuditReceipt, DecisionOutcome, SecurityTaxonomyMapping
+
+_secret_scrubber = SecretScrubber()
+
+
+def _redact_secrets(value: Any) -> Any:
+    """Recursively replace secret-shaped substrings in a JSON-ish value.
+
+    The ledger is the forensic artifact of record, so a credential that an agent
+    inlined into a tool argument (a password in a SQL string, an API key in a
+    header dict) must not be persisted to it verbatim. Structure is preserved;
+    only string leaves are scrubbed.
+    """
+    if isinstance(value, str):
+        return _secret_scrubber.scan_and_redact(value).sanitized_text
+    if isinstance(value, dict):
+        return {k: _redact_secrets(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_secrets(v) for v in value]
+    return value
+
+
+@contextlib.contextmanager
+def _interprocess_lock(lock_path: Path) -> Iterator[None]:
+    """Best-effort exclusive lock held for the duration of a ledger append.
+
+    The in-process threading.Lock cannot stop two *processes* (e.g. multiple
+    uvicorn/gunicorn workers) from racing the read-modify-write of the chain
+    tail and forking it. This adds an OS-level advisory lock on a sidecar file
+    so a multi-worker deployment still produces one linear, verifiable chain.
+    If the platform lock primitive is unavailable the append still proceeds
+    (degrading to the previous single-process guarantee) rather than failing.
+    """
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            import fcntl  # POSIX
+
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except ImportError:
+            try:
+                import msvcrt  # Windows
+
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            except OSError:
+                pass
+        except OSError:
+            pass
+        yield
+    finally:
+        with contextlib.suppress(Exception):
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except ImportError:
+                with contextlib.suppress(OSError):
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        os.close(fd)
 
 
 class AuditLedger:
@@ -30,12 +94,16 @@ class AuditLedger:
     def __init__(self, log_file: Path | str = "atlas_audit.jsonl"):
         self.log_file = Path(log_file)
         self.checkpoint_file = Path(str(self.log_file) + ".checkpoint")
+        self.lock_file = Path(str(self.log_file) + ".lock")
         self.genesis_hash = "0000000000000000000000000000000000000000000000000000000000000000"
         self._hmac_key = os.environ.get("ATLAS_AUDIT_HMAC_SECRET")
         self._last_hash, self._count = self._get_latest_state()
         # record_decision() does blocking file I/O with no `await` inside it, so a single
         # event loop can't interleave two calls mid-write -- but concurrent worker *threads*
         # calling it can race the read-modify-write of _last_hash/_count and fork the chain.
+        # The threading.Lock covers threads in one process; _interprocess_lock (taken in
+        # record_decision) plus a re-read of the chain tail from disk under that lock
+        # covers multiple worker processes writing the same ledger file.
         self._lock = threading.Lock()
 
     def _get_latest_state(self) -> tuple[str, int]:
@@ -98,6 +166,8 @@ class AuditLedger:
         """Append a new verified step receipt to the ledger."""
         receipt_id = f"rcpt_{secrets.token_hex(8)}"
         violation_reasons = violation_reasons or []
+        # Never persist secret-shaped material to the forensic record.
+        safe_arguments = _redact_secrets(arguments)
 
         payload_for_hashing = {
             "receipt_id": receipt_id,
@@ -107,14 +177,18 @@ class AuditLedger:
             "agent_id": agent_id,
             "agent_role": agent_role,
             "tool_name": tool_name,
-            "arguments": arguments,
+            "arguments": safe_arguments,
             "decision": decision.value,
             "policy_name": policy_name,
             "violation_reasons": violation_reasons,
             "taxonomy": taxonomy.model_dump() if taxonomy else None,
         }
 
-        with self._lock:
+        with self._lock, _interprocess_lock(self.lock_file):
+            # Re-read the chain tail from disk under the lock so appends from
+            # sibling worker processes since this instance last wrote are
+            # chained onto, not overwritten.
+            self._last_hash, self._count = self._get_latest_state()
             prev_hash = self._last_hash
             current_hash = self._compute_hash(prev_hash, payload_for_hashing)
 
@@ -126,7 +200,7 @@ class AuditLedger:
                 agent_id=agent_id,
                 agent_role=agent_role,
                 tool_name=tool_name,
-                arguments=arguments,
+                arguments=safe_arguments,
                 decision=decision,
                 policy_name=policy_name,
                 violation_reasons=violation_reasons,
@@ -199,8 +273,13 @@ class AuditLedger:
                 except Exception as e:
                     return False, idx, f"Corrupted JSON on line {idx}: {e}"
 
+                if not isinstance(entry, dict):
+                    return False, idx, f"Malformed receipt on line {idx}: not a JSON object"
+
                 # 1. Verify prev_hash link
                 actual_prev_hash = entry.get("prev_hash")
+                if not isinstance(actual_prev_hash, str):
+                    return False, idx, f"Receipt on line {idx} is missing a valid 'prev_hash'"
                 if actual_prev_hash != expected_prev_hash:
                     return (
                         False,
@@ -208,21 +287,26 @@ class AuditLedger:
                         f"Hash chain broken at line {idx}! Expected prev_hash {expected_prev_hash[:12]}..., found {actual_prev_hash[:12]}...",
                     )
 
-                # 2. Recompute hash
-                payload = {
-                    "receipt_id": entry["receipt_id"],
-                    "trace_id": entry["trace_id"],
-                    "user_id": entry["user_id"],
-                    "tenant_id": entry["tenant_id"],
-                    "agent_id": entry["agent_id"],
-                    "agent_role": entry["agent_role"],
-                    "tool_name": entry["tool_name"],
-                    "arguments": entry["arguments"],
-                    "decision": entry["decision"],
-                    "policy_name": entry["policy_name"],
-                    "violation_reasons": entry["violation_reasons"],
-                    "taxonomy": entry.get("taxonomy"),
-                }
+                # 2. Recompute hash. A receipt missing any hashed field has been
+                # truncated or hand-edited -- report it as tampering rather than
+                # letting a KeyError escape as an unhandled 500.
+                try:
+                    payload = {
+                        "receipt_id": entry["receipt_id"],
+                        "trace_id": entry["trace_id"],
+                        "user_id": entry["user_id"],
+                        "tenant_id": entry["tenant_id"],
+                        "agent_id": entry["agent_id"],
+                        "agent_role": entry["agent_role"],
+                        "tool_name": entry["tool_name"],
+                        "arguments": entry["arguments"],
+                        "decision": entry["decision"],
+                        "policy_name": entry["policy_name"],
+                        "violation_reasons": entry["violation_reasons"],
+                        "taxonomy": entry.get("taxonomy"),
+                    }
+                except KeyError as e:
+                    return False, idx, f"Receipt on line {idx} is missing required field {e} -- ledger tampered"
                 computed_hash = self._compute_hash(actual_prev_hash, payload)
                 if computed_hash != entry.get("current_hash"):
                     return (

@@ -23,6 +23,18 @@ class RecursiveDeobfuscator:
 
     BASE64_CANDIDATE_REGEX = re.compile(r"(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?")
 
+    # Hard ceiling on the input this engine will process. Every argument value
+    # reaching the PEP is run through here (and through sqlglot/bashlex after),
+    # inside a multi-pass loop, with regex scans whose cost is superlinear in
+    # the length of a long run of base64-alphabet characters. Without a cap a
+    # single multi-megabyte argument is a cheap CPU-exhaustion DoS against the
+    # gateway that sits in the request path of every agent action. Anything
+    # longer than this is truncated before scanning -- a genuine tool argument
+    # (a SQL statement, a path, a URL) is never legitimately this large, and a
+    # payload that only becomes malicious past 64 KiB is not a realistic threat
+    # model for argument inspection.
+    MAX_INPUT_LEN = 65_536
+
     def normalize(self, text: str, max_depth: int = 5) -> DeobfuscationResult:
         """Recursively normalize and decode text until fixed point or max depth reached."""
         if not text:
@@ -32,6 +44,10 @@ class RecursiveDeobfuscator:
                 unpacked_layers=[],
                 is_obfuscated=False,
             )
+
+        original_text = text
+        if len(text) > self.MAX_INPUT_LEN:
+            text = text[: self.MAX_INPUT_LEN]
 
         current = text
         unpacked_layers = []
@@ -129,7 +145,7 @@ class RecursiveDeobfuscator:
                 break
 
         return DeobfuscationResult(
-            original_text=text,
+            original_text=original_text,
             normalized_text=current,
             unpacked_layers=unpacked_layers,
             is_obfuscated=len(unpacked_layers) > 0,

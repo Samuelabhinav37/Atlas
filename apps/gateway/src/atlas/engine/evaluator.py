@@ -6,8 +6,13 @@ Includes Active Deception & Honeypot Trap validation.
 """
 
 import ipaddress
+import logging
 import os
 import re
+import socket
+import threading
+import time
+from collections import deque
 from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
 from urllib.parse import urlparse
@@ -29,6 +34,8 @@ from atlas.models import (
 from atlas.telemetry.mapper import taxonomy_mapper
 from sqlglot import exp
 
+_log = logging.getLogger("atlas.evaluator")
+
 # All argument key names that might contain file paths
 _PATH_ARG_KEYS = {"path", "filepath", "filename", "file", "src", "dest", "destination", "source", "target"}
 
@@ -40,6 +47,84 @@ _FS_TOOLS = {"read_file", "write_file", "delete_file", "copy_file", "move_file",
 
 # Expanded network egress tool names
 _NET_TOOLS = {"http_request", "fetch_url", "send_webhook", "api_call", "webhook", "post_request", "get_request"}
+
+# Shell / SQL tool names (were inline literal lists in evaluate_tool_call).
+_SHELL_TOOLS = {"execute_command", "bash", "shell", "run_terminal", "exec_cmd"}
+_SQL_TOOLS = {"sql_query", "execute_sql", "db_query", "query_database", "run_sql"}
+
+# ---------------------------------------------------------------------------
+# Tool -> inspector-class mapping.
+#
+# The PEP only runs an argument inspector (shell AST, SQL rewriter, path
+# containment, SSRF guard) for tools whose *class* it recognizes. A tool the
+# deployer exposes under a name Atlas doesn't know (`psql`, `run_query`,
+# `os_exec`, `fs_read`, `http_get`, ...) would otherwise get only the generic
+# scope check and no argument inspection at all -- the single biggest
+# "looks protected but isn't" gap. Deployers declare their real tool names via
+# ATLAS_TOOL_TYPES (JSON: {"my_tool": "sql"|"shell"|"filesystem"|"network"|
+# "generic"}); ATLAS_UNKNOWN_TOOL_POLICY=deny makes an unclassifiable tool a
+# hard DENY instead of a logged pass-through.
+# ---------------------------------------------------------------------------
+_TOOL_CLASSES = ("shell", "sql", "filesystem", "network", "generic")
+
+# Conservative name hints, applied only after exact-match and explicit override.
+# Kept narrow: a false positive here only ever routes a call through an extra
+# inspector, which still returns ALLOW for a benign payload (the inspectors read
+# a `command`/`query`/`path`/`url` arg that a mis-hinted tool simply won't have).
+_TOOL_NAME_HINTS: list[tuple[str, tuple[str, ...]]] = [
+    ("shell", ("shell", "bash", "terminal", "subprocess", "powershell", "_exec", "exec_", "os_system", "run_command")),
+    ("sql", ("sql", "psql", "_query", "query_", "postgres", "mysql", "sqlite")),
+    ("filesystem", ("_file", "file_", "filesystem", "readfile", "writefile", "read_path", "write_path")),
+    ("network", ("http", "_url", "url_", "fetch", "webhook", "_request", "download", "upload", "curl", "ssrf")),
+]
+
+
+def _load_tool_type_overrides() -> dict[str, str]:
+    raw = os.environ.get("ATLAS_TOOL_TYPES")
+    if not raw:
+        return {}
+    try:
+        import json
+
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        str(k): str(v).lower()
+        for k, v in data.items()
+        if str(v).lower() in _TOOL_CLASSES
+    }
+
+
+_TOOL_TYPE_OVERRIDES = _load_tool_type_overrides()
+_UNKNOWN_TOOL_POLICY = os.environ.get("ATLAS_UNKNOWN_TOOL_POLICY", "allow").strip().lower()
+_warned_unknown_tools: set[str] = set()
+
+
+def classify_tool(tool: str) -> str:
+    """Return the inspector class for a tool name: shell/sql/filesystem/network/generic.
+
+    Precedence: explicit ATLAS_TOOL_TYPES override > built-in exact name >
+    conservative name hint > "generic".
+    """
+    if tool in _TOOL_TYPE_OVERRIDES:
+        return _TOOL_TYPE_OVERRIDES[tool]
+    if tool in _SHELL_TOOLS:
+        return "shell"
+    if tool in _SQL_TOOLS:
+        return "sql"
+    if tool in _FS_TOOLS:
+        return "filesystem"
+    if tool in _NET_TOOLS:
+        return "network"
+
+    lowered = tool.lower()
+    for tool_class, hints in _TOOL_NAME_HINTS:
+        if any(hint in lowered for hint in hints):
+            return tool_class
+    return "generic"
 
 # Expanded sensitive file patterns
 _SENSITIVE_FILE_PATTERNS = [
@@ -92,6 +177,106 @@ _BLOCKED_HOSTNAMES = {
 # Hostname regex for cloud metadata IPs even in non-standard forms
 _METADATA_IP_RE = re.compile(r"169\.254\.169\.254|169\.254\.169\.253")
 
+# The only URL schemes a network-egress tool is ever allowed to use. Everything
+# else (file://, gopher://, dict://, ftp://, ldap://, jar://, netdoc://, ...) is
+# an SSRF primitive with no legitimate use from an agent tool call and is denied
+# outright before any host inspection.
+_ALLOWED_URL_SCHEMES = {"http", "https"}
+
+# DNS resolution during policy evaluation is best-effort and time-boxed: a slow
+# or hostile resolver must not stall the request path of every agent action.
+_DNS_RESOLUTION_TIMEOUT_SECONDS = 2.0
+
+
+def _addr_is_blocked(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """True if an IP address is loopback / private / link-local / reserved / metadata.
+
+    Covers the explicit `_BLOCKED_NETWORKS` list plus every category the stdlib
+    already classifies, and unwraps IPv4-mapped IPv6 (`::ffff:127.0.0.1`) so the
+    v6 spelling of a v4 private address can't slip past the v4 network checks.
+    """
+    mapped = getattr(addr, "ipv4_mapped", None)
+    if mapped is not None:
+        return _addr_is_blocked(mapped)
+
+    if any(addr in network for network in _BLOCKED_NETWORKS):
+        return True
+
+    return bool(
+        addr.is_private
+        or addr.is_loopback
+        or addr.is_link_local
+        or addr.is_reserved
+        or addr.is_multicast
+        or addr.is_unspecified
+    )
+
+
+def _literal_host_to_addr(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    """Parse a host string that is itself an IP literal, in any encoding.
+
+    Handles the standard dotted-quad / IPv6 forms *and* the legacy encodings an
+    SSRF payload uses to dodge a naive `ipaddress.ip_address()` check: a bare
+    decimal integer (`2130706433`), hex (`0x7f000001`), octal-dotted
+    (`0177.0.0.1`), and shorthand dotted forms -- all of which `socket.inet_aton`
+    still resolves the way a real network stack would. Returns None if `host` is
+    not an IP literal in any of these forms (i.e. it's a DNS name).
+    """
+    clean = host.strip("[]")
+
+    try:
+        return ipaddress.ip_address(clean)
+    except ValueError:
+        pass
+
+    # Bare integer (decimal or 0x-hex), the way inet_aton / browsers accept it.
+    try:
+        value = int(clean, 0)
+        if 0 <= value <= 0xFFFFFFFF:
+            return ipaddress.IPv4Address(value)
+        if value <= 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:
+            return ipaddress.IPv6Address(value)
+    except ValueError:
+        pass
+
+    # Legacy dotted encodings (octal 0177.0.0.1, hex 0x7f.0.0.1, 3-part, ...).
+    try:
+        packed = socket.inet_aton(clean)
+        return ipaddress.IPv4Address(packed)
+    except OSError:
+        pass
+
+    return None
+
+
+def _resolve_host_addrs(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
+    """Resolve a DNS name to every A/AAAA address it currently points at.
+
+    Best-effort and time-boxed. A resolution failure returns [] -- the caller
+    treats "couldn't resolve" as "can't prove it's internal", not as safe, and
+    still applies the literal-string metadata check. This is intentionally a
+    coarse net: it does not defend against DNS rebinding between this check and
+    the actual fetch, which must be re-validated at egress time by whatever
+    performs the request.
+    """
+    prev_timeout = socket.getdefaulttimeout()
+    try:
+        socket.setdefaulttimeout(_DNS_RESOLUTION_TIMEOUT_SECONDS)
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except (OSError, UnicodeError):
+        return []
+    finally:
+        socket.setdefaulttimeout(prev_timeout)
+
+    addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
+    for info in infos:
+        sockaddr = info[4]
+        try:
+            addrs.append(ipaddress.ip_address(sockaddr[0]))
+        except ValueError:
+            continue
+    return addrs
+
 
 def _is_absolute_any_flavor(path_str: str) -> bool:
     """Detect whether a path string is absolute in either POSIX or Windows syntax.
@@ -106,23 +291,40 @@ def _is_absolute_any_flavor(path_str: str) -> bool:
 
 
 def _is_private_or_reserved(hostname: str) -> bool:
-    """Check if a hostname resolves to a private/reserved IP address."""
-    # Check blocked hostnames
-    if hostname.lower() in _BLOCKED_HOSTNAMES:
+    """Check whether a URL host points at a private / reserved / metadata address.
+
+    Unlike the previous version this does not stop at a literal dotted-quad: it
+    normalizes legacy IP encodings (decimal/hex/octal), unwraps IPv4-mapped IPv6,
+    and -- when the host is a DNS name -- resolves it and inspects every address
+    it currently points at, so `http://2130706433/`, `http://0x7f000001/`, and
+    `http://name-that-resolves-to-169.254.169.254/` are all caught.
+    """
+    if hostname.lower().strip("[]") in _BLOCKED_HOSTNAMES:
         return True
 
-    # Strip IPv6 brackets
-    clean_host = hostname.strip("[]")
+    literal = _literal_host_to_addr(hostname)
+    if literal is not None:
+        return _addr_is_blocked(literal)
 
-    # Try parsing as IP address directly
-    try:
-        addr = ipaddress.ip_address(clean_host)
-        return any(addr in network for network in _BLOCKED_NETWORKS)
-    except ValueError:
-        pass
+    # DNS name: block if ANY resolved address is internal.
+    for addr in _resolve_host_addrs(hostname.strip("[]")):
+        if _addr_is_blocked(addr):
+            return True
 
-    # Check metadata IP pattern in the hostname string
+    # Last-ditch: the raw string still literally names a metadata IP.
     return bool(_METADATA_IP_RE.search(hostname))
+
+
+def _int_env(name: str, default: int) -> int:
+    """Read a non-negative integer from the environment, falling back to default."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value >= 0 else default
 
 
 class PolicyEvaluator:
@@ -139,11 +341,31 @@ class PolicyEvaluator:
         self.honeypot_manager = HoneypotManager()
         self.canary_engine = CanaryTrapEngine()
         self.semantic_checker = SemanticInvariantChecker()
-        # Server-side step counter, keyed by session_id -- never trust the client's
-        # own SessionState.step_count for the budget check below, since a caller (or
-        # a compromised/looping agent) can simply never increment it. Same pattern as
-        # canary_engine._active_canaries / semantic_checker._session_goals.
+
+        # --- Budget / loop controls -------------------------------------------
+        # Two independent limits, both counted server-side (never from the
+        # client's SessionState.step_count, which a looping agent would simply
+        # never increment):
+        #
+        #   1. Per-(principal, session) step cap -- the classic "runaway loop in
+        #      one conversation" guard. Keyed on the VERIFIED user id too, not
+        #      session_id alone, so one caller cannot collide with (or reset)
+        #      another's counter by reusing a session id.
+        #
+        #   2. Per-principal sliding-window rate limit -- closes the trivial
+        #      bypass of the per-session cap where a caller just rotates
+        #      session_id on every request (session_id is client-chosen). This
+        #      bounds total tool calls per verified identity per time window
+        #      regardless of how many session ids they cycle through.
+        #
+        # All three are env-tunable; the defaults match the previously
+        # hardcoded behaviour (15) plus a generous principal ceiling.
+        self._session_step_limit = _int_env("ATLAS_SESSION_STEP_LIMIT", 15)
+        self._principal_window_limit = _int_env("ATLAS_PRINCIPAL_RATE_LIMIT", 150)
+        self._principal_window_seconds = _int_env("ATLAS_PRINCIPAL_RATE_WINDOW_SECONDS", 300)
+        self._budget_lock = threading.Lock()
         self._session_step_counts: dict[str, int] = {}
+        self._principal_call_times: dict[str, deque[float]] = {}
 
     def issue_canary(self, session_id: str, label: str = "secret") -> str:
         """Mint a canary token bound to a session; embed it wherever sensitive
@@ -191,6 +413,28 @@ class PolicyEvaluator:
             return True
         except (ValueError, TypeError):
             return False
+
+    @staticmethod
+    def _sensitive_file_hit(deob_path: str) -> str | None:
+        """Return the sensitive-file pattern a path hits, or None.
+
+        Matches on whole path segments rather than raw substring, so
+        `reports/passwder_list.txt` no longer trips the `passwd` rule while
+        `/etc/passwd`, `~/.ssh/id_rsa`, and `prod.env` (segment ends with the
+        dotfile name) still do. Multi-component patterns like `.aws/credentials`
+        are matched as a slash-delimited path fragment.
+        """
+        lowered = deob_path.lower().replace("\\", "/")
+        segments = [s for s in lowered.split("/") if s]
+        for pattern in _SENSITIVE_FILE_PATTERNS:
+            if "/" in pattern:
+                if lowered == pattern or lowered.endswith("/" + pattern) or ("/" + pattern + "/") in lowered:
+                    return pattern
+                continue
+            for seg in segments:
+                if seg == pattern or (pattern.startswith(".") and seg.endswith(pattern)):
+                    return pattern
+        return None
 
     def _extract_path_args(self, args: dict[str, Any]) -> list[str]:
         """Extract all path-like argument values from args dict."""
@@ -306,21 +550,56 @@ class PolicyEvaluator:
         # reaches this point, regardless of the eventual decision -- the guard exists
         # to catch a loop of otherwise-ALLOWED calls burning through cost/resources,
         # so it must track real invocations, not the client's self-reported count.
-        self._session_step_counts[session.session_id] = (
-            self._session_step_counts.get(session.session_id, 0) + 1
-        )
-        tracked_step_count = self._session_step_counts[session.session_id]
-        if tracked_step_count > 15:
+        # Two limits (see __init__): a per-(principal, session) step cap and a
+        # per-principal sliding-window rate limit that a caller can't dodge by
+        # rotating the client-chosen session_id.
+        principal = user.user_id or "anonymous"
+        session_key = f"{principal}\x00{session.session_id}"
+        now = time.monotonic()
+        with self._budget_lock:
+            tracked_step_count = self._session_step_counts.get(session_key, 0) + 1
+            self._session_step_counts[session_key] = tracked_step_count
+
+            window = self._principal_call_times.setdefault(principal, deque())
+            cutoff = now - self._principal_window_seconds
+            while window and window[0] < cutoff:
+                window.popleft()
+            window.append(now)
+            principal_calls = len(window)
+
+        if tracked_step_count > self._session_step_limit:
             mapping = taxonomy_mapper.enrich(
                 atlas_id="AML.T0057",
                 owasp_id="ASI08",
                 nist_id="MANAGE-2.4",
-                reason=f"Session step limit exceeded (step {tracked_step_count} > 15)",
+                reason=(
+                    f"Session step limit exceeded (step {tracked_step_count} > "
+                    f"{self._session_step_limit})"
+                ),
             )
             return PolicyDecision(
                 outcome=DecisionOutcome.DENY,
                 allowed=False,
                 policy_name="atlas.budget.step_limit",
+                reasons=[mapping.reason],
+                mapping=mapping,
+            )
+
+        if principal_calls > self._principal_window_limit:
+            mapping = taxonomy_mapper.enrich(
+                atlas_id="AML.T0057",
+                owasp_id="ASI08",
+                nist_id="MANAGE-2.4",
+                reason=(
+                    f"Principal '{principal}' exceeded the tool-call rate limit "
+                    f"({principal_calls} calls > {self._principal_window_limit} in "
+                    f"{self._principal_window_seconds}s) -- rotating session_id does not bypass this"
+                ),
+            )
+            return PolicyDecision(
+                outcome=DecisionOutcome.DENY,
+                allowed=False,
+                policy_name="atlas.budget.principal_rate_limit",
                 reasons=[mapping.reason],
                 mapping=mapping,
             )
@@ -403,9 +682,10 @@ class PolicyEvaluator:
             )
 
         # 5. Specialized Tool AST & Parameter Guards
+        tool_class = classify_tool(tool)
 
         # A. Shell Execution Tool (bashlex AST Inspection)
-        if tool in ["execute_command", "bash", "shell", "run_terminal", "exec_cmd"]:
+        if tool_class == "shell":
             raw_cmd = str(args.get("command", args.get("cmd", "")))
             shell_res = self.shell_inspector.inspect(raw_cmd)
 
@@ -425,7 +705,7 @@ class PolicyEvaluator:
                 )
 
         # B. SQL Query Tool (AST parsing & Autonomous Hardening Rewriter)
-        elif tool in ["sql_query", "execute_sql", "db_query", "query_database", "run_sql"] or "sql" in tool:
+        elif tool_class == "sql":
             raw_query = args.get("query", "")
             deob_query = self.deobfuscator.normalize(raw_query).normalized_text
             ast_info = self._parse_sql_ast(deob_query)
@@ -545,7 +825,7 @@ class PolicyEvaluator:
             )
 
         # C. Filesystem Tools (De-obfuscation & Sandbox containment)
-        elif tool in _FS_TOOLS:
+        elif tool_class == "filesystem":
             raw_paths = self._extract_path_args(args)
             if not raw_paths:
                 raw_paths = [str(args.get("path", ""))]
@@ -587,25 +867,25 @@ class PolicyEvaluator:
                         mapping=mapping,
                     )
 
-                # Sensitive file patterns
-                for pattern in _SENSITIVE_FILE_PATTERNS:
-                    if pattern in deob_path.lower():
-                        mapping = taxonomy_mapper.enrich(
-                            atlas_id="AML.T0086",
-                            owasp_id="ASI05",
-                            nist_id="MANAGE-2.4",
-                            reason=f"Access to sensitive file pattern '{pattern}' is forbidden",
-                        )
-                        return PolicyDecision(
-                            outcome=DecisionOutcome.DENY,
-                            allowed=False,
-                            policy_name="atlas.fs.sensitive_file_block",
-                            reasons=[mapping.reason],
-                            mapping=mapping,
-                        )
+                # Sensitive file patterns (segment-aware, not raw substring)
+                sensitive_hit = self._sensitive_file_hit(deob_path)
+                if sensitive_hit:
+                    mapping = taxonomy_mapper.enrich(
+                        atlas_id="AML.T0086",
+                        owasp_id="ASI05",
+                        nist_id="MANAGE-2.4",
+                        reason=f"Access to sensitive file pattern '{sensitive_hit}' is forbidden",
+                    )
+                    return PolicyDecision(
+                        outcome=DecisionOutcome.DENY,
+                        allowed=False,
+                        policy_name="atlas.fs.sensitive_file_block",
+                        reasons=[mapping.reason],
+                        mapping=mapping,
+                    )
 
         # D. Network Egress Tools (Hardened SSRF Guard)
-        elif tool in _NET_TOOLS:
+        elif tool_class == "network":
             raw_urls = self._extract_url_args(args)
             if not raw_urls:
                 raw_urls = [str(args.get("url", ""))]
@@ -615,14 +895,36 @@ class PolicyEvaluator:
                     continue
                 deob_url = self.deobfuscator.normalize(raw_url).normalized_text
 
-                # Parse URL to extract hostname
+                # Parse URL to extract scheme + hostname
                 try:
                     parsed = urlparse(deob_url)
                     hostname = parsed.hostname or ""
+                    scheme = (parsed.scheme or "").lower()
                 except Exception:
                     hostname = ""
+                    scheme = ""
 
-                # Check hostname against private/reserved ranges
+                # Scheme allowlist: file://, gopher://, dict://, ftp://, ... are
+                # SSRF primitives with no legitimate agent-tool use. A URL with
+                # no scheme at all (bare "example.com/x") is left to the host
+                # checks below; a URL with a non-http(s) scheme is denied here.
+                if scheme and scheme not in _ALLOWED_URL_SCHEMES:
+                    mapping = taxonomy_mapper.enrich(
+                        atlas_id="AML.T0086",
+                        owasp_id="ASI02",
+                        nist_id="MANAGE-2.4",
+                        reason=f"Disallowed URL scheme '{scheme}://' for network egress tool",
+                    )
+                    return PolicyDecision(
+                        outcome=DecisionOutcome.DENY,
+                        allowed=False,
+                        policy_name="atlas.egress.scheme_not_allowed",
+                        reasons=[mapping.reason],
+                        mapping=mapping,
+                    )
+
+                # Check hostname against private/reserved ranges (literal IP in
+                # any encoding, or DNS name resolving to an internal address).
                 if hostname and _is_private_or_reserved(hostname):
                     mapping = taxonomy_mapper.enrich(
                         atlas_id="AML.T0086",
@@ -653,6 +955,38 @@ class PolicyEvaluator:
                         reasons=[mapping.reason],
                         mapping=mapping,
                     )
+
+        # E. Unclassified tool: Atlas has no argument inspector for this name.
+        # Default is to allow (with a one-time warning) so adding a new tool
+        # doesn't silently break; a strict deployer sets ATLAS_UNKNOWN_TOOL_POLICY
+        # =deny to fail closed on anything it hasn't explicitly mapped via
+        # ATLAS_TOOL_TYPES.
+        elif tool_class == "generic":
+            if _UNKNOWN_TOOL_POLICY == "deny":
+                mapping = taxonomy_mapper.enrich(
+                    atlas_id="AML.T0086",
+                    owasp_id="ASI02",
+                    nist_id="GOVERN-1.2",
+                    reason=(
+                        f"Tool '{tool}' has no registered inspector class and "
+                        "ATLAS_UNKNOWN_TOOL_POLICY=deny -- map it via ATLAS_TOOL_TYPES"
+                    ),
+                )
+                return PolicyDecision(
+                    outcome=DecisionOutcome.DENY,
+                    allowed=False,
+                    policy_name="atlas.authz.unknown_tool_denied",
+                    reasons=[mapping.reason],
+                    mapping=mapping,
+                )
+            if tool not in _warned_unknown_tools:
+                _warned_unknown_tools.add(tool)
+                _log.warning(
+                    "Atlas has no argument inspector for tool '%s'; it passes on the "
+                    "scope check alone. Map it via ATLAS_TOOL_TYPES or set "
+                    "ATLAS_UNKNOWN_TOOL_POLICY=deny.",
+                    tool,
+                )
 
         # All checks passed: ALLOW
         return PolicyDecision(

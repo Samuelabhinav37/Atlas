@@ -17,6 +17,12 @@ from atlas.models import UserIdentity
 _ALGORITHM = "HS256"
 _ENV_VAR = "ATLAS_JWT_SECRET"
 
+# Tokens are issued and verified with an explicit audience so a token minted for
+# some *other* service that happens to share this secret cannot be replayed
+# against Atlas. Deployments that mint tokens from their own IdP must set the
+# same `aud`; override the expected value with ATLAS_JWT_AUDIENCE.
+_AUDIENCE = os.environ.get("ATLAS_JWT_AUDIENCE", "atlas-gateway")
+
 
 class InvalidTokenError(Exception):
     """Raised when a bearer token is missing, malformed, expired, or has a bad signature."""
@@ -51,6 +57,7 @@ def issue_user_token(
     now = int(time.time())
     payload = {
         "sub": user_id,
+        "aud": _AUDIENCE,
         "tenant_id": tenant_id,
         "roles": roles or ["user"],
         "scopes": scopes,
@@ -61,9 +68,14 @@ def issue_user_token(
 
 
 def verify_user_token(token: str) -> UserIdentity:
-    """Verify a bearer token's signature and expiry, returning the identity it asserts."""
+    """Verify a bearer token's signature, expiry, and audience, returning the identity it asserts."""
     try:
-        payload = jwt.decode(token, _signing_key(), algorithms=[_ALGORITHM])
+        payload = jwt.decode(
+            token,
+            _signing_key(),
+            algorithms=[_ALGORITHM],
+            audience=_AUDIENCE,
+        )
     except jwt.PyJWTError as e:
         raise InvalidTokenError(str(e)) from e
 

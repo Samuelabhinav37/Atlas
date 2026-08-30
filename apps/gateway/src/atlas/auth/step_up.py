@@ -4,6 +4,7 @@ Enforces OWASP ASI03 (Identity & Privilege Abuse) and ASI09 (Human-Agent Trust).
 """
 
 import secrets
+import threading
 import time
 from dataclasses import dataclass, field
 from enum import StrEnum
@@ -37,6 +38,10 @@ class StepUpAuthManager:
 
     def __init__(self):
         self._challenges: dict[str, StepUpChallenge] = {}
+        # Serializes the check-then-transition in approve/reject/consume so two
+        # concurrent requests can't both act on one PENDING/APPROVED challenge
+        # (e.g. double-spending a single human approval across replayed calls).
+        self._lock = threading.Lock()
 
     def create_challenge(
         self,
@@ -79,36 +84,40 @@ class StepUpAuthManager:
 
     def approve_challenge(self, challenge_id: str, approver_id: str) -> bool:
         """Approve a pending human-in-the-loop challenge."""
-        challenge = self.get_challenge(challenge_id)
-        if not challenge or challenge.status != ChallengeStatus.PENDING:
-            return False
+        with self._lock:
+            challenge = self.get_challenge(challenge_id)
+            if not challenge or challenge.status != ChallengeStatus.PENDING:
+                return False
 
-        challenge.status = ChallengeStatus.APPROVED
-        challenge.resolved_by = approver_id
-        return True
+            challenge.status = ChallengeStatus.APPROVED
+            challenge.resolved_by = approver_id
+            return True
 
     def reject_challenge(self, challenge_id: str, approver_id: str) -> bool:
         """Reject a pending human-in-the-loop challenge."""
-        challenge = self.get_challenge(challenge_id)
-        if not challenge or challenge.status != ChallengeStatus.PENDING:
-            return False
+        with self._lock:
+            challenge = self.get_challenge(challenge_id)
+            if not challenge or challenge.status != ChallengeStatus.PENDING:
+                return False
 
-        challenge.status = ChallengeStatus.REJECTED
-        challenge.resolved_by = approver_id
-        return True
+            challenge.status = ChallengeStatus.REJECTED
+            challenge.resolved_by = approver_id
+            return True
 
     def consume_challenge(self, challenge_id: str) -> bool:
         """Atomically transition an APPROVED challenge to CONSUMED.
 
         Must be called exactly once, at the moment a challenge's approval is actually
         relied on to authorize an action -- this ensures a single human approval can
-        authorize exactly one action rather than being replayable across many.
+        authorize exactly one action rather than being replayable across many. The
+        lock makes the check-then-set genuinely atomic against concurrent callers.
         """
-        challenge = self.get_challenge(challenge_id)
-        if not challenge or challenge.status != ChallengeStatus.APPROVED:
-            return False
-        challenge.status = ChallengeStatus.CONSUMED
-        return True
+        with self._lock:
+            challenge = self.get_challenge(challenge_id)
+            if not challenge or challenge.status != ChallengeStatus.APPROVED:
+                return False
+            challenge.status = ChallengeStatus.CONSUMED
+            return True
 
     def get_pending_challenges(self) -> list[StepUpChallenge]:
         """Return all active pending challenges that have not expired."""

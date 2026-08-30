@@ -5,9 +5,11 @@ Includes Step-Up Human-In-The-Loop (HITL) approvals and Inter-Agent Cryptographi
 
 import contextlib
 import json
+import os
 import secrets
 from typing import Any
 
+import httpx
 from atlas.audit.ledger import AuditLedger
 from atlas.auth.delegation import AgentDelegationManager
 from atlas.auth.step_up import ChallengeStatus, StepUpAuthManager
@@ -27,6 +29,8 @@ from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 
 app = FastAPI(
     title="Atlas AI Agent Security Control Plane",
@@ -34,14 +38,46 @@ app = FastAPI(
     version="0.1.0",
 )
 
+# Reject oversized request bodies before they reach any handler. Every argument
+# value is run through recursive de-obfuscation + sqlglot/bashlex parsing, whose
+# cost grows with input size, so an unbounded body is a cheap CPU-DoS against the
+# gateway that sits in the path of every agent action. 1 MiB is far above any
+# legitimate tool-call payload; override with ATLAS_MAX_REQUEST_BYTES.
+_MAX_REQUEST_BYTES = int(os.environ.get("ATLAS_MAX_REQUEST_BYTES", str(1 * 1024 * 1024)))
+
+
+@app.middleware("http")
+async def _limit_request_body_size(request: Request, call_next):
+    content_length = request.headers.get("content-length")
+    if content_length is not None:
+        try:
+            if int(content_length) > _MAX_REQUEST_BYTES:
+                return JSONResponse(
+                    status_code=413,
+                    content={"detail": f"Request body exceeds {_MAX_REQUEST_BYTES} bytes"},
+                )
+        except ValueError:
+            return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
+    return await call_next(request)
+
 # Core Components
 evaluator = PolicyEvaluator()
-audit_ledger = AuditLedger(log_file="atlas_audit.jsonl")
+audit_ledger = AuditLedger(log_file=os.environ.get("ATLAS_AUDIT_LOG", "atlas_audit.jsonl"))
 injection_detector = PromptInjectionDetector()
 inter_tool_scrubber = InterToolScrubber()
 canary_engine = CanaryTrapEngine()
 step_up_manager = StepUpAuthManager()
 delegation_manager = AgentDelegationManager()
+
+# Upstream LLM provider for /v1/chat/completions -- any OpenAI-compatible
+# Chat Completions API (OpenAI itself, Azure OpenAI via base URL override, or
+# a self-hosted server like vLLM/Ollama/LM Studio). Read once at import time;
+# unset ATLAS_UPSTREAM_API_KEY means that one endpoint is unavailable (503),
+# not that the whole gateway fails to start -- unlike ATLAS_JWT_SECRET, this
+# is optional infrastructure only one endpoint needs (a deployer using only
+# /v1/agent/evaluate directly, per AGENTS.md Pattern B, doesn't need it).
+_UPSTREAM_BASE_URL = os.environ.get("ATLAS_UPSTREAM_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+_UPSTREAM_API_KEY = os.environ.get("ATLAS_UPSTREAM_API_KEY")
 
 _bearer_scheme = HTTPBearer(auto_error=True)
 
@@ -69,6 +105,12 @@ async def require_step_up_approver(
     if "step_up:approve" not in user.scopes and "admin:all" not in user.scopes:
         raise HTTPException(status_code=403, detail="Caller lacks required scope: step_up:approve")
     return user
+
+
+def _require_scope(user: UserIdentity, scope: str) -> None:
+    """Raise 403 unless the verified caller holds `scope` (or admin:all)."""
+    if scope not in user.scopes and "admin:all" not in user.scopes:
+        raise HTTPException(status_code=403, detail=f"Caller lacks required scope: {scope}")
 
 
 class EvaluateToolRequest(BaseModel):
@@ -116,6 +158,7 @@ class ChatCompletionRequest(BaseModel):
     messages: list[ChatMessage]
     tools: list[dict[str, Any]] | None = None
     temperature: float | None = 0.7
+    session_id: str | None = None
 
 
 @app.get("/v1/health")
@@ -361,17 +404,30 @@ async def proxy_chat_completion(
     x_agent_id: str = Header(default="agent_default"),
     x_agent_role: str = Header(default="analyst"),
 ):
-    """OpenAI-compatible ingress endpoint: prompt-injection scanning ahead of an upstream LLM call.
+    """OpenAI-compatible reverse proxy: ingress prompt-injection scanning, a real
+    upstream Chat Completions call (requires ATLAS_UPSTREAM_API_KEY), then policy
+    evaluation of every tool_call the model proposes before any of them are
+    returned to the caller. Non-streaming only.
 
-    STUB: this does not call a real upstream model. It returns a canned completion and
-    never sees or evaluates tool_calls through the PEP, since there is no real model
-    response to extract them from -- see AGENTS.md Pattern A for the current limitation.
     `user` identity/scopes come only from a verified bearer token, same as
     /v1/agent/evaluate; `X-Agent-Id`/`X-Agent-Role` remain headers since they identify
-    which agent framework is calling, not a privilege grant.
+    which agent framework is calling, not a privilege grant. `session_id`, if given,
+    scopes budget/goal-drift/canary tracking across turns of the same conversation --
+    the session's tracked goal is (re-)derived from the FIRST user message in the
+    transcript each call, since multi-turn callers resend the full history each
+    request and later tool calls should be judged against the ORIGINAL objective,
+    not whatever the most recent message says.
+
+    Requires the `chat:completions` scope (or `admin:all`): this endpoint spends
+    the operator's own upstream API key, so it must not be callable by every
+    token that can merely reach /v1/agent/evaluate. Per-identity call volume is
+    additionally bounded by the PEP's principal rate limit.
     """
+    _require_scope(user, "chat:completions")
+
     trace_id = f"tr_{secrets.token_hex(6)}"
     agent = AgentIdentity(agent_id=x_agent_id, role=x_agent_role)
+    session_id = req.session_id or trace_id
 
     # 1. Ingress prompt inspection
     last_user_msg = next((m.content for m in reversed(req.messages) if m.role == "user" and m.content), "")
@@ -405,42 +461,153 @@ async def proxy_chat_completion(
             },
         )
 
-    # 2. Return an OpenAI-compatible payload (simulated LLM response or tool interceptor)
-    return {
-        "id": f"chatcmpl-{secrets.token_hex(8)}",
-        "object": "chat.completion",
-        "created": 1771300000,
+    # 2. Track this session's original goal for the Goal Drift Check.
+    first_user_msg = next((m.content for m in req.messages if m.role == "user" and m.content), "")
+    if first_user_msg:
+        evaluator.set_session_goal(session_id, first_user_msg)
+
+    if not _UPSTREAM_API_KEY:
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "ATLAS_UPSTREAM_API_KEY is not configured -- this gateway has no real "
+                "upstream model to call. Set it to an API key for any OpenAI-compatible "
+                "provider (optionally with ATLAS_UPSTREAM_BASE_URL for a non-OpenAI "
+                "endpoint). See README Quickstart."
+            ),
+        )
+
+    # 3. Real upstream call
+    upstream_payload: dict[str, Any] = {
         "model": req.model,
+        "messages": [m.model_dump(exclude_none=True) for m in req.messages],
+        "temperature": req.temperature,
+    }
+    if req.tools:
+        upstream_payload["tools"] = req.tools
+
+    try:
+        async with httpx.AsyncClient(timeout=30.0) as http_client:
+            upstream_resp = await http_client.post(
+                f"{_UPSTREAM_BASE_URL}/chat/completions",
+                headers={"Authorization": f"Bearer {_UPSTREAM_API_KEY}"},
+                json=upstream_payload,
+            )
+            upstream_resp.raise_for_status()
+    except httpx.HTTPStatusError as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Upstream model provider returned an error: {e.response.status_code} {e.response.text[:500]}",
+        ) from e
+    except httpx.RequestError as e:
+        raise HTTPException(status_code=502, detail=f"Failed to reach upstream model provider: {e}") from e
+
+    upstream_data = upstream_resp.json()
+    choice = (upstream_data.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    proposed_tool_calls = message.get("tool_calls") or []
+
+    # 4. Evaluate every proposed tool_call through the real PEP before any of
+    # them are returned to the caller -- this is the entire point of Atlas
+    # sitting between the orchestrator and the model. Allowed calls carry
+    # through any modified_args (e.g. auto-hardened SQL) instead of the raw
+    # proposal; denied calls are stripped out and reported separately rather
+    # than silently handed to whatever executes tool_calls downstream.
+    allowed_tool_calls = []
+    blocked_tool_calls = []
+    for tc in proposed_tool_calls:
+        fn = tc.get("function") or {}
+        tool_name = fn.get("name", "")
+        try:
+            tool_args = json.loads(fn.get("arguments") or "{}")
+        except json.JSONDecodeError:
+            tool_args = {}
+
+        decision = evaluator.evaluate_tool_call(
+            user=user,
+            agent=agent,
+            tool=tool_name,
+            args=tool_args,
+            session=SessionState(session_id=session_id),
+        )
+        audit_ledger.record_decision(
+            trace_id=trace_id,
+            user_id=user.user_id,
+            tenant_id=user.tenant_id,
+            agent_id=agent.agent_id,
+            agent_role=agent.role,
+            tool_name=tool_name,
+            arguments=tool_args,
+            decision=decision.outcome,
+            policy_name=decision.policy_name,
+            violation_reasons=decision.reasons,
+            taxonomy=decision.mapping,
+        )
+
+        if decision.allowed:
+            final_args = decision.modified_args if decision.modified_args else tool_args
+            allowed_tool_calls.append({**tc, "function": {**fn, "arguments": json.dumps(final_args)}})
+        else:
+            blocked_tool_calls.append(
+                {
+                    "tool_call_id": tc.get("id"),
+                    "tool_name": tool_name,
+                    "arguments": tool_args,
+                    "policy_name": decision.policy_name,
+                    "reasons": decision.reasons,
+                }
+            )
+
+    message_out = dict(message)
+    if allowed_tool_calls:
+        message_out["tool_calls"] = allowed_tool_calls
+    else:
+        message_out.pop("tool_calls", None)
+
+    return {
+        "id": upstream_data.get("id", f"chatcmpl-{secrets.token_hex(8)}"),
+        "object": "chat.completion",
+        "created": upstream_data.get("created"),
+        "model": upstream_data.get("model", req.model),
         "choices": [
             {
                 "index": 0,
-                "message": {
-                    "role": "assistant",
-                    "content": "Request analyzed and verified by Atlas Control Plane.",
-                },
-                "finish_reason": "stop",
+                "message": message_out,
+                "finish_reason": choice.get("finish_reason", "stop"),
             }
         ],
-        "usage": {"prompt_tokens": 50, "completion_tokens": 15, "total_tokens": 65},
+        "usage": upstream_data.get("usage", {}),
         "atlas_trace": {
             "trace_id": trace_id,
-            "status": "VERIFIED_ALLOW",
-            "stub_response": True,
-            "note": "This endpoint does not call a real upstream model yet; see AGENTS.md Pattern A.",
+            "session_id": session_id,
+            "status": "VERIFIED_ALLOW" if not blocked_tool_calls else "PARTIAL_BLOCK",
+            "blocked_tool_calls": blocked_tool_calls,
         },
     }
 
 
 @app.get("/v1/audit/receipts")
 async def get_audit_receipts(limit: int = 50, user: UserIdentity = Depends(get_verified_user)):
-    """Return the latest N receipts from the cryptographic audit ledger."""
-    receipts = []
+    """Return the latest N audit receipts visible to the caller.
+
+    Receipts carry raw tool arguments (SQL text, file paths, payment amounts), so
+    a caller only ever sees receipts for its own tenant. `admin:all` (a platform
+    operator, single tenant "default" by convention) sees everything. Previously
+    this returned every tenant's receipts to any authenticated token.
+    """
+    limit = max(1, min(limit, 500))
+    cross_tenant = "admin:all" in user.scopes or "audit:read_all" in user.scopes
+
+    receipts: list[dict[str, Any]] = []
     if audit_ledger.log_file.exists():
         with open(audit_ledger.log_file, encoding="utf-8") as f:
             for line in f:
-                if line.strip():
-                    with contextlib.suppress(Exception):
-                        receipts.append(json.loads(line.strip()))
+                if not line.strip():
+                    continue
+                with contextlib.suppress(Exception):
+                    entry = json.loads(line.strip())
+                    if cross_tenant or entry.get("tenant_id") == user.tenant_id:
+                        receipts.append(entry)
     return {"receipts": receipts[-limit:]}
 
 

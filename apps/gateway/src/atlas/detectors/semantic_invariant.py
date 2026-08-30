@@ -61,6 +61,16 @@ class SemanticInvariantChecker:
     """
     Evaluates semantic divergence between an agent's initial user objective
     and downstream intermediate tool action proposals.
+
+    This is a best-effort heuristic, not a guarantee: similarity is a crude
+    word / 3-gram cosine overlap, and the "critical verb" signal can be
+    satisfied by an attacker who phrases the initial objective to share a verb
+    and a target token with the eventual malicious call. On the /v1/chat/
+    completions path in particular the "initial objective" is re-derived from
+    the caller-supplied first message on every request, so treat a PASS here as
+    "no obvious drift", not proof of alignment. It is one layer among the scope,
+    role, AST, canary and step-up checks -- never the only thing standing
+    between an agent and a destructive action.
     """
 
     def __init__(self, drift_threshold: float = 0.15):

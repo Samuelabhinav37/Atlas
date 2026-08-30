@@ -143,7 +143,29 @@ python -m atlas.cli serve --host 127.0.0.1 --port 8000
 needs `ATLAS_UPSTREAM_API_KEY` set to an API key for any OpenAI-compatible provider -- it's
 optional infrastructure only that one endpoint needs, so the gateway starts fine without it
 (that endpoint just returns 503 until it's set). Point at a non-OpenAI provider (Azure OpenAI,
-a self-hosted vLLM/Ollama server, etc) with `ATLAS_UPSTREAM_BASE_URL`.
+a self-hosted vLLM/Ollama server, etc) with `ATLAS_UPSTREAM_BASE_URL`. Callers of that
+endpoint must additionally hold the `chat:completions` scope, since it spends the operator's
+upstream key.
+
+Run a **single worker process**: step-up challenges, budget/rate counters, canary tokens and
+goal-drift state are per-process in-memory. The audit ledger is safe across processes (file
+lock + sidecar checkpoint); the rest is not.
+
+#### Environment variables
+
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `ATLAS_JWT_SECRET` | *(required)* | HS256 signing secret for caller identity tokens. |
+| `ATLAS_JWT_AUDIENCE` | `atlas-gateway` | Expected `aud` claim; set the same value in your IdP. |
+| `ATLAS_AUDIT_HMAC_SECRET` | *(unset)* | If set, HMAC-signs the ledger checkpoint so it can't be forged with filesystem write access alone. |
+| `ATLAS_AUDIT_LOG` | `atlas_audit.jsonl` | Ledger path (point at a mounted directory in containers). |
+| `ATLAS_UPSTREAM_API_KEY` / `ATLAS_UPSTREAM_BASE_URL` | unset / OpenAI | Upstream model for `/v1/chat/completions`. |
+| `ATLAS_WORKSPACE_ROOT` | CWD | Sandbox root for filesystem-tool containment. |
+| `ATLAS_TOOL_TYPES` | `{}` | JSON map of your tool names to inspector class (`sql`/`shell`/`filesystem`/`network`/`generic`). |
+| `ATLAS_UNKNOWN_TOOL_POLICY` | `allow` | Set `deny` to fail closed on any tool name with no inspector class. |
+| `ATLAS_SESSION_STEP_LIMIT` | `15` | Per-(principal, session) tool-call cap. |
+| `ATLAS_PRINCIPAL_RATE_LIMIT` / `ATLAS_PRINCIPAL_RATE_WINDOW_SECONDS` | `150` / `300` | Per-principal sliding-window tool-call rate limit (survives `session_id` rotation). |
+| `ATLAS_MAX_REQUEST_BYTES` | `1048576` | Reject larger request bodies with `413`. |
 
 ### 3. Run the Adversarial Threat Benchmark Suite
 ```bash

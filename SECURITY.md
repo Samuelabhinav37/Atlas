@@ -13,4 +13,14 @@ Instead, use [GitHub private vulnerability reporting](https://github.com/Samuela
 - Bypass of Policy Decision Point (PEP) AST inspectors.
 - Flaws in the SHA-256 cryptographic audit hash-chain verification.
 - Indirect prompt injection filter evasion techniques.
-- SSRF / Egress guard bypasses.
+- SSRF / Egress guard bypasses (encoded IP forms, DNS-rebinding, and non-`http(s)`
+  schemes are already handled; re-validation at fetch time is the deployer's
+  responsibility).
+- Budget / rate-limit bypasses.
+- Cross-tenant data exposure through any endpoint.
+
+### Known non-goals (documented, not vulnerabilities)
+
+- Multi-worker deployments: only the audit ledger is process-safe. Run one
+  worker, or supply shared state.
+- The goal-drift check is a best-effort heuristic, not an enforcement boundary.

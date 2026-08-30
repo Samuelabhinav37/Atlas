@@ -75,6 +75,22 @@ Every major security framework describes or tests AI systems, but **none enforce
 
 ---
 
+### Error 7: Runtime-security hardening pass (audit follow-up)
+
+A self-audit turned up a set of bypasses and gaps; all fixed together:
+
+* **SSRF guard understood only literal dotted-quad IPs.** `http://2130706433/`, `http://0x7f000001/`, `http://0177.0.0.1/`, `http://[::ffff:127.0.0.1]/`, and DNS names resolving to internal addresses all passed. **Fix:** `_literal_host_to_addr` normalizes decimal/hex/octal/`inet_aton` forms, `_addr_is_blocked` unwraps IPv4-mapped IPv6 and checks every stdlib category, DNS names are resolved (time-boxed) and every A/AAAA checked, and non-`http(s)` schemes (`file:`, `gopher:`, …) are denied outright (`atlas.egress.scheme_not_allowed`).
+* **Loop/budget guard was keyed on the client-chosen `session_id`.** Rotating it every request evaded the 15-step cap. **Fix:** per-`(verified user_id, session_id)` step cap *plus* a per-principal sliding-window rate limit (`atlas.budget.principal_rate_limit`); both env-tunable (`ATLAS_SESSION_STEP_LIMIT`, `ATLAS_PRINCIPAL_RATE_LIMIT`, `ATLAS_PRINCIPAL_RATE_WINDOW_SECONDS`).
+* **`/v1/audit/receipts` returned every tenant's receipts (with raw arguments) to any token.** **Fix:** results filtered to the caller's `tenant_id` unless it holds `admin:all` / `audit:read_all`.
+* **The audit ledger persisted raw tool arguments**, so a credential inlined into a query/header was written verbatim. **Fix:** `SecretScrubber` runs over arguments before hashing/writing.
+* **Ledger chain forked under multiple worker processes** (`threading.Lock` only covers one process). **Fix:** OS-level `_interprocess_lock` on a sidecar `.lock` file plus a re-read of the chain tail from disk under that lock. The rest of the in-memory state (step-up, budget, canary, goal) is still single-worker only — now documented and warned at startup.
+* **Tool→inspector dispatch was a hardcoded name list**, so a tool exposed under an unrecognized name (`psql`, `os_exec`, …) got only the scope check. **Fix:** `classify_tool()` with exact names + conservative name hints + `ATLAS_TOOL_TYPES` JSON override, and `ATLAS_UNKNOWN_TOOL_POLICY=deny` to fail closed on anything unmapped.
+* **No request-size or ReDoS guard.** **Fix:** `RecursiveDeobfuscator.MAX_INPUT_LEN` (64 KiB) truncation before regex/parse, and a body-size middleware (`ATLAS_MAX_REQUEST_BYTES`, default 1 MiB → `413`).
+* **`/v1/chat/completions` spent the operator's upstream key for any token.** **Fix:** now requires the `chat:completions` scope; call volume additionally bounded by the principal rate limit.
+* **Smaller:** step-up approve/consume made atomic with a lock; JWT now carries and verifies `aud` (`ATLAS_JWT_AUDIENCE`); `verify_ledger` reports a missing hashed field as tampering instead of raising `KeyError`; sensitive-file matching is segment-aware (`reports/passwder_list.txt` no longer trips the `passwd` rule); added `.dockerignore`; `compose.yaml` now requires `ATLAS_AUDIT_HMAC_SECRET` and mounts the ledger directory.
+
+---
+
 ## 3. How to Run & Use Atlas
 
 ### Method A: Start Gateway & Visual Dashboard

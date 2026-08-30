@@ -13,13 +13,31 @@ services:
       # own with `python -c "import secrets; print(secrets.token_hex(32))"` and set it
       # in the environment (e.g. via `docker compose --env-file`), don't commit a real one.
       - ATLAS_JWT_SECRET=${ATLAS_JWT_SECRET:?ATLAS_JWT_SECRET must be set}
+      # Signs the audit-ledger checkpoint so forging a matching checkpoint needs the
+      # secret, not just write access to the mounted ledger directory. Strongly
+      # recommended whenever the ledger is on a bind mount as below.
+      - ATLAS_AUDIT_HMAC_SECRET=${ATLAS_AUDIT_HMAC_SECRET:?ATLAS_AUDIT_HMAC_SECRET must be set}
+      - ATLAS_AUDIT_LOG=/app/audit/atlas_audit.jsonl
+      # Optional: only /v1/chat/completions (reverse-proxy pattern) needs these.
+      # - ATLAS_UPSTREAM_API_KEY=${ATLAS_UPSTREAM_API_KEY:-}
+      # - ATLAS_UPSTREAM_BASE_URL=${ATLAS_UPSTREAM_BASE_URL:-https://api.openai.com/v1}
+    # NOTE: run a SINGLE worker process. Step-up challenges, budget/rate counters,
+    # canary and goal-drift state are per-process in-memory; the audit ledger is
+    # multi-process safe (file-locked) but the rest is not. Scale with replicas
+    # behind sticky sessions + shared state, not with --workers.
     volumes:
       - ./policies:/policies:ro
       - ./taxonomy:/taxonomy:ro
-      - ./atlas_audit.jsonl:/app/atlas_audit.jsonl
+      # Bind-mount the ledger DIRECTORY (not just the file) so the sidecar
+      # checkpoint and .lock files live next to it.
+      - ./audit:/app/audit
+      - atlas_workspace:/workspace
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/v1/health')"]
       interval: 10s
       timeout: 5s
       retries: 3
     restart: unless-stopped
+
+volumes:
+  atlas_workspace:

@@ -196,3 +196,49 @@ def test_concurrent_writers_do_not_fork_the_hash_chain(tmp_path: Path):
     valid, count, msg = ledger.verify_ledger()
     assert valid is True, msg
     assert count == n_threads
+
+
+def test_arguments_are_secret_redacted_before_persisting(tmp_path: Path):
+    """The ledger is the forensic record; a credential an agent inlined into a
+    tool argument must be redacted before it is hashed and written, not stored
+    verbatim."""
+    log_file = tmp_path / "audit_secrets.jsonl"
+    ledger = AuditLedger(log_file=log_file)
+
+    ledger.record_decision(
+        trace_id="tr_1",
+        user_id="u1",
+        tenant_id="t1",
+        agent_id="a1",
+        agent_role="analyst",
+        tool_name="http_request",
+        arguments={"headers": {"Authorization": "Bearer sk-ant-api03-abcdefghijklmnopqrstuvwx"}},
+        decision=DecisionOutcome.ALLOW,
+        policy_name="atlas.authz.allow",
+    )
+
+    raw = log_file.read_text(encoding="utf-8")
+    assert "sk-ant-api03-abcdefghijklmnopqrstuvwx" not in raw
+    assert "REDACTED" in raw
+    valid, count, msg = ledger.verify_ledger()
+    assert valid is True, msg
+
+
+def test_verify_ledger_reports_missing_field_as_tampering(tmp_path: Path):
+    """A receipt line missing a hashed field must be reported as tampering, not
+    crash verify_ledger with an unhandled KeyError."""
+    log_file = tmp_path / "audit_trunc.jsonl"
+    ledger = AuditLedger(log_file=log_file)
+    ledger.record_decision(
+        trace_id="tr_1", user_id="u1", tenant_id="t1", agent_id="a1", agent_role="analyst",
+        tool_name="sql_query", arguments={"query": "SELECT 1"},
+        decision=DecisionOutcome.ALLOW, policy_name="atlas.authz.allow",
+    )
+    lines = log_file.read_text(encoding="utf-8").splitlines()
+    entry = json.loads(lines[0])
+    del entry["tool_name"]
+    log_file.write_text(json.dumps(entry) + "\n", encoding="utf-8")
+
+    valid, _idx, msg = ledger.verify_ledger()
+    assert valid is False
+    assert "tamper" in msg.lower()

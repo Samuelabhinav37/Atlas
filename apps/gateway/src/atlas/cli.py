@@ -3,6 +3,7 @@ Atlas CLI: Command line tool to run the gateway, verify audit trails, and simula
 """
 
 import json
+import os
 from pathlib import Path
 
 import typer
@@ -27,13 +28,26 @@ def serve(
     port: int = typer.Option(8000, help="Port to listen on"),
     reload: bool = typer.Option(False, help="Enable auto-reload"),
 ):
-    """Start the Atlas Security Control Plane reverse proxy server and Visual Dashboard."""
+    """Start the Atlas Security Control Plane reverse proxy server and Visual Dashboard.
+
+    Runs a single worker process on purpose: step-up challenges, budget/rate
+    counters, canary tokens and goal-drift state are per-process in-memory. The
+    audit ledger is safe across processes (file-locked); the rest is not. To
+    scale, run replicas behind sticky routing with shared state, not multiple
+    workers against one in-memory instance.
+    """
+    if not os.environ.get("ATLAS_JWT_SECRET"):
+        console.print(
+            "[bold red]ATLAS_JWT_SECRET is not set[/bold red] -- identity-verifying "
+            "endpoints will fail on first use. Set it before serving."
+        )
     console.print(
         Panel.fit(
             "[bold cyan]Atlas AI Agent Security Control Plane[/bold cyan]\n"
             f"[green]API Gateway: http://{host}:{port}[/green]\n"
             f"[bold magenta]Visual Observability Dashboard: http://{host}:{port}/dashboard[/bold magenta]\n"
-            "[yellow]Enforcing MITRE ATLAS, OWASP Agentic 2026, and NIST AI RMF[/yellow]",
+            "[yellow]Enforcing MITRE ATLAS, OWASP Agentic 2026, and NIST AI RMF[/yellow]\n"
+            "[dim]Single-worker only: in-memory step-up / budget / canary state is not shared across processes.[/dim]",
             title="Atlas Gateway",
         )
     )
@@ -42,7 +56,10 @@ def serve(
 
 @app.command()
 def verify_audit(
-    log_file: Path = typer.Option(Path("atlas_audit.jsonl"), help="Path to audit ledger JSONL"),
+    log_file: Path = typer.Option(
+        Path(os.environ.get("ATLAS_AUDIT_LOG", "atlas_audit.jsonl")),
+        help="Path to audit ledger JSONL (defaults to $ATLAS_AUDIT_LOG)",
+    ),
 ):
     """Verify cryptographic SHA-256 hash-chain integrity of the audit ledger."""
     ledger = AuditLedger(log_file=log_file)

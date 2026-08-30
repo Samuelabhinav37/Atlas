@@ -29,12 +29,19 @@ All enforcement above runs as native Python in `atlas.engine.evaluator.PolicyEva
 
 ## 3. Integration Patterns
 
-### Pattern A: OpenAI / Anthropic Reverse Proxy (STUB -- ingress scanning only, no real proxying yet)
-`/v1/chat/completions` currently only runs ingress prompt-injection scanning and returns a
-canned completion -- it does not call a real upstream model, and since there's no real model
-response, it never sees or evaluates `tool_calls` through the PEP. Treat this pattern as a
-placeholder for a future real reverse proxy, not a working integration today. User identity
-comes from a verified bearer token (same as Pattern B below), not a header:
+### Pattern A: OpenAI-Compatible Reverse Proxy
+`/v1/chat/completions` runs ingress prompt-injection scanning, forwards the request to a real
+upstream model (any OpenAI-compatible Chat Completions API -- OpenAI itself, Azure OpenAI via
+`ATLAS_UPSTREAM_BASE_URL`, or a self-hosted server like vLLM/Ollama), and evaluates every
+`tool_call` the model proposes through the PEP before returning any of them to the caller.
+Requires `ATLAS_UPSTREAM_API_KEY` to be set server-side (503 if missing); non-streaming only.
+Denied tool_calls are stripped from `choices[0].message.tool_calls` and reported instead under
+`atlas_trace.blocked_tool_calls`; allowed ones carry through any policy-hardened arguments
+(e.g. an auto-injected SQL `LIMIT`) instead of the model's raw proposal. Pass `session_id` to
+scope budget/goal-drift/canary tracking across turns of one conversation -- the tracked goal is
+(re-)derived from the first user message each call, since multi-turn callers resend the full
+history each request. User identity comes from a verified bearer token (same as Pattern B
+below), not a header:
 ```python
 from openai import OpenAI
 
@@ -45,6 +52,11 @@ client = OpenAI(
         "X-Agent-ID": "analyst_agent_01",
         "X-Agent-Role": "analyst",
     },
+)
+completion = client.chat.completions.create(
+    model="gpt-4o",
+    messages=[{"role": "user", "content": "Summarize last quarter's sales."}],
+    extra_body={"session_id": "conv_42"},
 )
 ```
 
@@ -72,10 +84,12 @@ if not decision["allowed"]:
 ```
 
 ### Pattern C: Inter-Tool Return Sanitization
-Sanitize untrusted external data retrieved by tools before returning it to the LLM context:
+Sanitize untrusted external data retrieved by tools before returning it to the LLM context
+(requires a verified bearer token, same as every other endpoint):
 ```python
 scrub_response = httpx.post(
     "http://localhost:8000/v1/agent/scrub",
+    headers={"Authorization": f"Bearer {user_token}"},
     json={
         "tool_name": "web_search",
         "raw_content": untrusted_webpage_html,
