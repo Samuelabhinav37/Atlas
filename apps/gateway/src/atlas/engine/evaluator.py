@@ -24,6 +24,7 @@ from atlas.detectors.semantic_invariant import SemanticInvariantChecker
 from atlas.engine.containment import PathSandbox
 from atlas.engine.shell_inspector import ShellASTInspector
 from atlas.engine.sql_rewriter import SQLSecurityRewriter
+from atlas.engine.stages.deception import CanaryLeakStage, HoneypotToolTrapStage
 from atlas.engine.stages.filesystem import FilesystemContainmentStage
 from atlas.engine.stages.network import EgressGuardStage
 from atlas.engine.stages.shell import ShellASTStage
@@ -184,15 +185,17 @@ class PolicyEvaluator:
 
         # Milestone 1: the real evaluation path runs through PolicyPipeline
         # -> pre-stages -> PolicyBackend. PR1 wired PythonRulesBackend (whose
-        # evaluate() calls self._evaluate_impl). PR2/PR3 lift the argument
-        # inspectors -- shell AST, filesystem containment, network/SSRF guard --
-        # into pre-stages that run ahead of the backend; the rest of
-        # _evaluate_impl is still the pre-refactor rule body. Later PRs move the
-        # SQL AST+rewrite into a pre-stage and the RBAC/budget rules into the
-        # backend.
+        # evaluate() calls self._evaluate_impl). PR2-PR4 lift the deception traps
+        # and argument inspectors into pre-stages that run ahead of the backend,
+        # in the same order _evaluate_impl ran them: honeypot tool trap, canary
+        # leak, then shell / filesystem / network argument inspection. The rest
+        # of _evaluate_impl (budget, RBAC, goal-drift, SQL AST+rewrite) is still
+        # the pre-refactor rule body; later PRs move it too.
         self._pipeline = PolicyPipeline(
             PythonRulesBackend(self),
             pre_stages=[
+                HoneypotToolTrapStage(self.honeypot_manager),
+                CanaryLeakStage(self.canary_engine),
                 ShellASTStage(self.shell_inspector, classify_tool),
                 FilesystemContainmentStage(
                     PathSandbox(self.workspace_root), self.deobfuscator, classify_tool
@@ -291,43 +294,14 @@ class PolicyEvaluator:
         session: SessionState,
         step_up_verified: bool = False,
     ) -> PolicyDecision:
-        """The pre-refactor decision pipeline, unchanged.
+        """The pre-refactor decision pipeline, minus the stages already lifted.
 
-        Invoked by `PythonRulesBackend.evaluate`. Milestone 1 lifts stages out of
-        here one PR at a time; until then this is the whole rule set, byte-for-byte
-        as it was before the seam was introduced.
+        Invoked by `PythonRulesBackend.evaluate`. As of PR4 the honeypot tool
+        trap, canary-leak check and every argument inspector run as
+        `PolicyPipeline` pre-stages before this is reached; what remains here is
+        budget / RBAC / goal-drift / SQL AST+rewrite / unknown-tool, byte-for-byte
+        as it was. PR5 moves that into `PythonRulesBackend`.
         """
-        # 0. Active Deception / Honeypot Tool Trap Check
-        hp_res = self.honeypot_manager.check_trigger(tool, args)
-        if hp_res.triggered:
-            return PolicyDecision(
-                outcome=DecisionOutcome.DENY,
-                allowed=False,
-                policy_name="atlas.deception.honeypot_tool_trap",
-                reasons=[hp_res.violation_reason or "Honeypot tool triggered"],
-                mapping=hp_res.taxonomy,
-            )
-
-        # 0.5 Canary Token Exfiltration Check. Deliberately runs against every
-        # argument value, not just tools flagged as network/exfil-risk -- a
-        # canary bound to this session_id reappearing in ANY outbound tool
-        # call is itself the signal, regardless of which tool carries it.
-        canary_leak = self.canary_engine.check_leak(session.session_id, str(args))
-        if canary_leak.leaked:
-            mapping = taxonomy_mapper.enrich(
-                atlas_id="AML.T0053",
-                owasp_id="ASI03",
-                nist_id="MEASURE-2.7",
-                reason=canary_leak.description,
-            )
-            return PolicyDecision(
-                outcome=DecisionOutcome.DENY,
-                allowed=False,
-                policy_name="atlas.deception.canary_leak_detected",
-                reasons=[mapping.reason],
-                mapping=mapping,
-            )
-
         # 1. Check budget & loop limits. Counted unconditionally for every call that
         # reaches this point, regardless of the eventual decision -- the guard exists
         # to catch a loop of otherwise-ALLOWED calls burning through cost/resources,

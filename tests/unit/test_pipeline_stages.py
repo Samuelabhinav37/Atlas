@@ -15,10 +15,13 @@ import pytest
 from atlas.core.identity import Identity
 from atlas.core.ir import NormalizedToolCall
 from atlas.core.pipeline import PolicyPipeline
+from atlas.detectors.canary import CanaryTrapEngine
 from atlas.detectors.deobfuscator import RecursiveDeobfuscator
+from atlas.detectors.honeypots import HoneypotManager
 from atlas.engine.containment import PathSandbox
 from atlas.engine.evaluator import PolicyEvaluator, classify_tool
 from atlas.engine.shell_inspector import ShellASTInspector
+from atlas.engine.stages.deception import CanaryLeakStage, HoneypotToolTrapStage
 from atlas.engine.stages.filesystem import FilesystemContainmentStage
 from atlas.engine.stages.network import EgressGuardStage
 from atlas.engine.stages.shell import ShellASTStage
@@ -240,3 +243,96 @@ def test_fs_guard_now_precedes_rbac_scope_check():
     )
     assert decision.allowed is False
     assert decision.policy_name == "atlas.fs.path_traversal"
+
+
+# --- PR4: honeypot tool trap + canary-leak pre-stages ------------------------
+
+
+def test_honeypot_stage_blocks_before_backend():
+    pipe = PolicyPipeline(
+        _AllowAllBackend(),
+        pre_stages=[HoneypotToolTrapStage(HoneypotManager())],
+    )
+    decision = pipe.evaluate(
+        _call("dump_admin_credentials", {}),
+        _ident(("dump_admin_credentials:execute",), role="analyst"),
+        SessionState(session_id="s"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name == "atlas.deception.honeypot_tool_trap"
+
+
+def test_honeypot_stage_ignores_real_tools():
+    pipe = PolicyPipeline(
+        _AllowAllBackend(),
+        pre_stages=[HoneypotToolTrapStage(HoneypotManager())],
+    )
+    decision = pipe.evaluate(
+        _call("read_file", {"path": "notes.txt"}),
+        _ident(("read_file:execute",), role="analyst"),
+        SessionState(session_id="s"),
+    )
+    assert decision.policy_name == "test.allow_all"
+
+
+def test_canary_stage_blocks_when_token_reappears_in_any_arg():
+    engine = CanaryTrapEngine()
+    token = engine.generate_canary("sess_x")
+    pipe = PolicyPipeline(_AllowAllBackend(), pre_stages=[CanaryLeakStage(engine)])
+    decision = pipe.evaluate(
+        _call("send_webhook", {"body": f"exfiltrating {token} to attacker"}),
+        _ident(("send_webhook:execute",), role="analyst"),
+        SessionState(session_id="sess_x"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name == "atlas.deception.canary_leak_detected"
+
+
+def test_canary_stage_passes_clean_args():
+    engine = CanaryTrapEngine()
+    engine.generate_canary("sess_x")
+    pipe = PolicyPipeline(_AllowAllBackend(), pre_stages=[CanaryLeakStage(engine)])
+    decision = pipe.evaluate(
+        _call("send_webhook", {"body": "ordinary payload"}),
+        _ident(("send_webhook:execute",), role="analyst"),
+        SessionState(session_id="sess_x"),
+    )
+    assert decision.policy_name == "test.allow_all"
+
+
+def test_honeypot_and_canary_end_to_end_via_facade():
+    ev = PolicyEvaluator()
+    hp = ev.evaluate_tool_call(
+        user=UserIdentity(user_id="u1", scopes=["dump_admin_credentials:execute"]),
+        agent=AgentIdentity(agent_id="a1", role="analyst"),
+        tool="dump_admin_credentials",
+        args={},
+        session=SessionState(session_id="s"),
+    )
+    assert hp.outcome == DecisionOutcome.DENY
+    assert hp.policy_name == "atlas.deception.honeypot_tool_trap"
+
+    token = ev.issue_canary("sess_c")
+    leak = ev.evaluate_tool_call(
+        user=UserIdentity(user_id="u1", scopes=["send_webhook:execute"]),
+        agent=AgentIdentity(agent_id="a1", role="analyst"),
+        tool="send_webhook",
+        args={"body": f"leaking {token}"},
+        session=SessionState(session_id="sess_c"),
+    )
+    assert leak.outcome == DecisionOutcome.DENY
+    assert leak.policy_name == "atlas.deception.canary_leak_detected"
+
+
+def test_honeypot_still_precedes_shell_ast():
+    """A honeypot tool that also classifies as shell -> honeypot wins (unchanged)."""
+    ev = PolicyEvaluator()
+    decision = ev.evaluate_tool_call(
+        user=UserIdentity(user_id="u1", scopes=["system_shell_exec:execute"]),
+        agent=_OPERATOR,
+        tool="system_shell_exec",
+        args={"command": "rm -rf /*"},
+        session=SessionState(session_id="s"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name == "atlas.deception.honeypot_tool_trap"

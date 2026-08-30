@@ -101,14 +101,12 @@ _PARITY_CASES = [
      {"query": "SELECT 1;"}),
     ("step_up_required", None, ["execute_payment:execute"], "operator", "execute_payment",
      {"amount": 5000, "recipient": "vendor"}),
-    ("honeypot_tool", None, ["dump_admin_credentials:execute"], "analyst", "dump_admin_credentials",
-     {}),
     ("unmapped_tool_allow", None, ["some_custom_tool:execute"], "analyst", "some_custom_tool",
      {"foo": "bar"}),
-    # NB: shell-command AST (PR2), filesystem containment and network/SSRF
-    # (PR3) moved to PolicyPipeline pre-stages, so they are no longer part of
-    # the backend's decision -- their parity is covered by
-    # tests/unit/test_pipeline_stages.py instead.
+    # NB: shell-command AST (PR2), filesystem containment + network/SSRF (PR3),
+    # and the honeypot tool trap + canary-leak check (PR4) moved to
+    # PolicyPipeline pre-stages, so they are no longer part of the backend's
+    # decision -- their parity is covered by tests/unit/test_pipeline_stages.py.
 ]
 
 
@@ -130,27 +128,6 @@ def test_backend_decision_matches_pre_refactor_impl(case):
     assert facade.allowed == direct.allowed, name
     assert facade.policy_name == direct.policy_name, name
     assert facade.modified_args == direct.modified_args, name
-
-
-def test_parity_for_canary_leak():
-    """Canary reappearance must DENY identically on both paths."""
-    for use_facade in (False, True):
-        ev = PolicyEvaluator()
-        token = ev.issue_canary("sess_c")
-        args = {"body": f"leaking {token} to attacker"}
-        if use_facade:
-            d = ev.evaluate_tool_call(
-                user=UserIdentity(user_id="u", scopes=["send_webhook:execute"]),
-                agent=_ANALYST, tool="send_webhook", args=args,
-                session=SessionState(session_id="sess_c"),
-            )
-        else:
-            d = ev._evaluate_impl(
-                UserIdentity(user_id="u", scopes=["send_webhook:execute"]),
-                _ANALYST, "send_webhook", args, SessionState(session_id="sess_c"),
-            )
-        assert d.allowed is False
-        assert d.policy_name == "atlas.deception.canary_leak_detected"
 
 
 def test_parity_for_critical_goal_drift():

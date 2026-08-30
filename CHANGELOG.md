@@ -46,17 +46,21 @@ Notable user-facing changes to Atlas will be recorded here. The project follows 
   `PolicyEvaluator.evaluate_tool_call` signature and every decision are unchanged
   — it is now a thin facade over the pipeline. First step of the
   universal-control-plane roadmap (`docs/RESEARCH_universal_control_plane.md`).
-- Argument inspectors now run as `PolicyPipeline` pre-stages, ahead of the
-  RBAC/budget backend instead of after it: shell-command AST
-  (`atlas.engine.stages.shell.ShellASTStage`), filesystem containment
+- The deception traps and argument inspectors now run as `PolicyPipeline`
+  pre-stages, in the order `PolicyEvaluator` always ran them: honeypot tool
+  trap (`atlas.engine.stages.deception.HoneypotToolTrapStage`), canary-leak
+  check (`...deception.CanaryLeakStage`), then shell-command AST
+  (`...stages.shell.ShellASTStage`), filesystem containment
   (`...stages.filesystem.FilesystemContainmentStage`), and the network / SSRF
   guard (`...stages.network.EgressGuardStage`). The path-sandbox and SSRF
-  primitives moved to `atlas.engine.containment` / `atlas.engine.egress`. A
-  call that is *both* a blocked argument (unsafe command, path traversal,
-  sandbox escape, sensitive file, SSRF target, disallowed scheme) and blocked
-  for another reason (missing scope, over budget, denied tool, canary in args)
-  now reports the argument-inspector policy name rather than the other one;
-  every such case was already a DENY and still is. Single-violation behaviour
-  and taxonomy are unchanged.
+  primitives moved to `atlas.engine.containment` / `atlas.engine.egress`.
+  Deception traps keep their existing precedence over everything. For the
+  argument inspectors, a call that is *both* a blocked argument (unsafe
+  command, path traversal, sandbox escape, sensitive file, SSRF target,
+  disallowed scheme) and blocked for another reason (missing scope, over
+  budget, denied tool) now reports the argument-inspector policy name rather
+  than the other one; every such case was already a DENY and still is.
+  Single-violation behaviour and taxonomy are unchanged. The SQL decoy-table
+  honeypot stays with the SQL branch until that moves in a later change.
 
 Historical development details remain available in the Git history and `docs/ENGINEERING_LOG.md`.
