@@ -166,6 +166,7 @@ lock + sidecar checkpoint); the rest is not.
 | `ATLAS_SESSION_STEP_LIMIT` | `15` | Per-(principal, session) tool-call cap. |
 | `ATLAS_PRINCIPAL_RATE_LIMIT` / `ATLAS_PRINCIPAL_RATE_WINDOW_SECONDS` | `150` / `300` | Per-principal sliding-window tool-call rate limit (survives `session_id` rotation). |
 | `ATLAS_MAX_REQUEST_BYTES` | `1048576` | Reject larger request bodies with `413`. |
+| `ATLAS_POLICY_BACKEND` | `python` | RBAC/ABAC decision backend. Only `python` is valid today; OPA/Cedar land in a later release. Argument inspection (shell/SQL/path/SSRF) always runs regardless. |
 
 ### 3. Run the Adversarial Threat Benchmark Suite
 ```bash

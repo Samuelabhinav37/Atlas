@@ -13,9 +13,14 @@ Milestone 1: the PolicyPipeline -> PolicyBackend seam.
 """
 
 import pytest
+from atlas.backends import PythonRulesBackend, get_backend
 from atlas.core.ir import NormalizedToolCall
 from atlas.core.pipeline import PolicyPipeline
+from atlas.detectors.deobfuscator import RecursiveDeobfuscator
+from atlas.detectors.honeypots import HoneypotManager
+from atlas.detectors.semantic_invariant import SemanticInvariantChecker
 from atlas.engine.evaluator import PolicyEvaluator
+from atlas.engine.sql_rewriter import SQLSecurityRewriter
 from atlas.models import (
     AgentIdentity,
     DecisionOutcome,
@@ -163,6 +168,35 @@ def test_budget_step_cap_trips_after_the_limit():
         )
     assert last.outcome == DecisionOutcome.DENY
     assert last.policy_name == "atlas.budget.step_limit"
+
+
+def _backend_kwargs():
+    return {
+        "semantic_checker": SemanticInvariantChecker(),
+        "deobfuscator": RecursiveDeobfuscator(),
+        "sql_rewriter": SQLSecurityRewriter(default_limit=100),
+        "honeypot_manager": HoneypotManager(),
+    }
+
+
+def test_get_backend_defaults_to_python():
+    assert isinstance(get_backend(**_backend_kwargs()), PythonRulesBackend)
+    assert isinstance(get_backend("python", **_backend_kwargs()), PythonRulesBackend)
+
+
+def test_get_backend_reads_env(monkeypatch):
+    monkeypatch.setenv("ATLAS_POLICY_BACKEND", "PYTHON")  # case-insensitive
+    assert isinstance(get_backend(**_backend_kwargs()), PythonRulesBackend)
+
+
+def test_get_backend_rejects_unknown_name():
+    with pytest.raises(ValueError, match="Unknown ATLAS_POLICY_BACKEND"):
+        get_backend("cedar", **_backend_kwargs())
+
+
+def test_evaluator_honours_policy_backend_arg():
+    with pytest.raises(ValueError, match="opa"):
+        PolicyEvaluator(policy_backend="opa")
 
 
 def test_backend_is_swappable_without_touching_pre_stages():

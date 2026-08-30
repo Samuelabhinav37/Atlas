@@ -8,7 +8,7 @@ Includes Active Deception & Honeypot Trap validation.
 import os
 from typing import Any
 
-from atlas.backends.python_rules import PythonRulesBackend
+from atlas.backends import get_backend
 from atlas.core.identity import Identity
 from atlas.core.ir import NormalizedToolCall
 from atlas.core.pipeline import PolicyPipeline
@@ -40,7 +40,7 @@ __all__ = ["PolicyEvaluator", "classify_tool"]
 class PolicyEvaluator:
     """Evaluates agent tool requests against authorization policies, AST inspectors, and auto-rewriters."""
 
-    def __init__(self, workspace_root: str | None = None):
+    def __init__(self, workspace_root: str | None = None, policy_backend: str | None = None):
         # No sensible cross-machine default exists for a sandbox root, so fall back
         # to an explicit env var and then the current working directory rather than
         # hardcoding any one deployment's path.
@@ -57,9 +57,10 @@ class PolicyEvaluator:
         # filesystem / network argument inspectors run as pre-stages, in the
         # order the old monolithic evaluate_tool_call ran them. The RBAC /
         # budget / goal-drift / SQL AST+rewrite / unknown-tool rules are the
-        # PolicyBackend (PythonRulesBackend by default); swapping the backend
-        # changes only that layer, the pre-stage inspection still runs.
-        self._backend = PythonRulesBackend(
+        # PolicyBackend, selected by $ATLAS_POLICY_BACKEND (default "python");
+        # swapping it changes only that layer, the pre-stage inspection still runs.
+        self._backend = get_backend(
+            policy_backend,
             semantic_checker=self.semantic_checker,
             deobfuscator=self.deobfuscator,
             sql_rewriter=self.sql_rewriter,

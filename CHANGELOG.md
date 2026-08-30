@@ -14,7 +14,8 @@ Notable user-facing changes to Atlas will be recorded here. The project follows 
 - Config knobs: `ATLAS_TOOL_TYPES`, `ATLAS_UNKNOWN_TOOL_POLICY`,
   `ATLAS_SESSION_STEP_LIMIT`, `ATLAS_PRINCIPAL_RATE_LIMIT`,
   `ATLAS_PRINCIPAL_RATE_WINDOW_SECONDS`, `ATLAS_MAX_REQUEST_BYTES`,
-  `ATLAS_JWT_AUDIENCE`, `ATLAS_AUDIT_LOG`.
+  `ATLAS_JWT_AUDIENCE`, `ATLAS_AUDIT_LOG`, `ATLAS_POLICY_BACKEND` (only
+  `python` is valid so far; OPA/Cedar land later).
 - `.dockerignore`.
 
 ### Security
@@ -72,5 +73,11 @@ Notable user-facing changes to Atlas will be recorded here. The project follows 
   `set_session_goal`. Swapping the backend changes only the RBAC/ABAC layer;
   the pre-stage argument inspection still runs. No behaviour change; the
   frozen `evaluate_tool_call` signature and every decision are unchanged.
+- `atlas.backends.get_backend()` factory selects the `PolicyBackend` from
+  `$ATLAS_POLICY_BACKEND` (or the `PolicyEvaluator(policy_backend=...)` arg);
+  `python` is the only valid value for now and an unknown name is a hard
+  `ValueError`. This completes milestone 1 of the universal-control-plane
+  roadmap: a `PolicyPipeline` of transport-independent argument-inspection
+  pre-stages in front of a swappable RBAC/ABAC backend.
 
 Historical development details remain available in the Git history and `docs/ENGINEERING_LOG.md`.
