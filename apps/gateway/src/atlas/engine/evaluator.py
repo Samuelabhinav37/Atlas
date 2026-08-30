@@ -18,6 +18,10 @@ from typing import Any
 from urllib.parse import urlparse
 
 import sqlglot
+from atlas.backends.python_rules import PythonRulesBackend
+from atlas.core.identity import Identity
+from atlas.core.ir import NormalizedToolCall
+from atlas.core.pipeline import PolicyPipeline
 from atlas.detectors.canary import CanaryTrapEngine
 from atlas.detectors.deobfuscator import RecursiveDeobfuscator
 from atlas.detectors.honeypots import HoneypotManager
@@ -367,6 +371,13 @@ class PolicyEvaluator:
         self._session_step_counts: dict[str, int] = {}
         self._principal_call_times: dict[str, deque[float]] = {}
 
+        # Milestone 1: the real evaluation path now runs through PolicyPipeline
+        # -> PolicyBackend. PR1 wires PythonRulesBackend, whose evaluate() calls
+        # straight back into self._evaluate_impl (the unchanged pre-refactor
+        # method body), so behaviour is identical and the seam is load-bearing.
+        # Later PRs move stages out of _evaluate_impl into the pipeline.
+        self._pipeline = PolicyPipeline(PythonRulesBackend(self))
+
     def issue_canary(self, session_id: str, label: str = "secret") -> str:
         """Mint a canary token bound to a session; embed it wherever sensitive
         context is loaded (e.g. a retrieved secret, a confidential document)
@@ -508,12 +519,35 @@ class PolicyEvaluator:
         session: SessionState,
         step_up_verified: bool = False,
     ) -> PolicyDecision:
-        """Run policy decision pipeline against input context with de-obfuscation and AST validation.
+        """Evaluate a single tool call. Frozen public entry point for all of 0.x.
+
+        Thin facade: normalize the legacy ``(tool, args)`` pair into the IR, build
+        the caller `Identity`, and run it through `PolicyPipeline`. The decision
+        logic itself lives in `_evaluate_impl` (and, as milestone 1 progresses,
+        moves into `PolicyPipeline` pre/post stages + `PythonRulesBackend`).
 
         `step_up_verified` must only ever be set True by a caller that has itself
         verified a matching, still-APPROVED StepUpChallenge (see proxy/server.py) --
-        it must never be derived from anything the client can set directly, since
-        that would let a caller self-approve its own sensitive action.
+        it must never be derived from anything the client can set directly.
+        """
+        call = NormalizedToolCall.from_legacy(tool, args)
+        identity = Identity(user=user, agent=agent, step_up_verified=step_up_verified)
+        return self._pipeline.evaluate(call, identity, session)
+
+    def _evaluate_impl(
+        self,
+        user: UserIdentity,
+        agent: AgentIdentity,
+        tool: str,
+        args: dict[str, Any],
+        session: SessionState,
+        step_up_verified: bool = False,
+    ) -> PolicyDecision:
+        """The pre-refactor decision pipeline, unchanged.
+
+        Invoked by `PythonRulesBackend.evaluate`. Milestone 1 lifts stages out of
+        here one PR at a time; until then this is the whole rule set, byte-for-byte
+        as it was before the seam was introduced.
         """
         # 0. Active Deception / Honeypot Tool Trap Check
         hp_res = self.honeypot_manager.check_trigger(tool, args)

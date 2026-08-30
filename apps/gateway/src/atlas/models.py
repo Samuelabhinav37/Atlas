@@ -79,3 +79,17 @@ class AuditReceipt(BaseModel):
     taxonomy: SecurityTaxonomyMapping | None = None
     prev_hash: str
     current_hash: str
+
+
+# Normalized tool-call IR -- re-exported so `from atlas.models import
+# NormalizedToolCall` keeps working as the IR becomes the internal contract.
+# `atlas.core.ir` has no intra-atlas imports, so this bottom-of-file import
+# cannot create a cycle.
+from atlas.core.ir import (  # noqa: E402,F401
+    CallSource,
+    NormalizedToolCall,
+    NormalizedToolResult,
+    ResultPart,
+    ResultPartKind,
+    TaintLabel,
+)

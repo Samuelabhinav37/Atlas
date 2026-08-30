@@ -37,4 +37,14 @@ Notable user-facing changes to Atlas will be recorded here. The project follows 
 - Step-up approve/consume is atomic; JWTs carry and verify an `aud` claim;
   sensitive-file matching is path-segment aware.
 
+### Internal
+
+- Added the `atlas.core` shared-core package: a normalized tool-call IR
+  (`NormalizedToolCall` / `NormalizedToolResult` / `TaintLabel`, re-exported from
+  `atlas.models`), a caller `Identity` value object, a `PolicyPipeline`, and a
+  `PolicyBackend` protocol with `PythonRulesBackend` as the default. The public
+  `PolicyEvaluator.evaluate_tool_call` signature and every decision are unchanged
+  — it is now a thin facade over the pipeline. First step of the
+  universal-control-plane roadmap (`docs/RESEARCH_universal_control_plane.md`).
+
 Historical development details remain available in the Git history and `docs/ENGINEERING_LOG.md`.
