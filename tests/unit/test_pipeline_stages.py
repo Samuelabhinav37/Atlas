@@ -15,8 +15,12 @@ import pytest
 from atlas.core.identity import Identity
 from atlas.core.ir import NormalizedToolCall
 from atlas.core.pipeline import PolicyPipeline
+from atlas.detectors.deobfuscator import RecursiveDeobfuscator
+from atlas.engine.containment import PathSandbox
 from atlas.engine.evaluator import PolicyEvaluator, classify_tool
 from atlas.engine.shell_inspector import ShellASTInspector
+from atlas.engine.stages.filesystem import FilesystemContainmentStage
+from atlas.engine.stages.network import EgressGuardStage
 from atlas.engine.stages.shell import ShellASTStage
 from atlas.models import (
     AgentIdentity,
@@ -131,3 +135,108 @@ def test_shell_guard_now_precedes_rbac_scope_check():
     )
     assert decision.allowed is False
     assert decision.policy_name == "atlas.shell.ast_execution_guard"
+
+
+# --- PR3: filesystem containment + network / SSRF pre-stages -------------------
+
+
+def _fs_net_pipe(backend=None):
+    deob = RecursiveDeobfuscator()
+    return PolicyPipeline(
+        backend or _AllowAllBackend(),
+        pre_stages=[
+            FilesystemContainmentStage(PathSandbox("/srv/workspace"), deob, classify_tool),
+            EgressGuardStage(deob, classify_tool),
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "policy_name"),
+    [
+        ("../../etc/passwd", "atlas.fs.path_traversal"),
+        ("/etc/shadow", "atlas.fs.sandbox_escape"),
+        ("/srv/workspace/.env", "atlas.fs.sensitive_file_block"),
+    ],
+)
+def test_filesystem_stage_blocks_before_backend(path, policy_name):
+    decision = _fs_net_pipe().evaluate(
+        _call("read_file", {"path": path}),
+        _ident(("read_file:execute",), role="analyst"),
+        SessionState(session_id="s"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name == policy_name
+
+
+def test_filesystem_stage_allows_contained_path():
+    decision = _fs_net_pipe().evaluate(
+        _call("read_file", {"path": "/srv/workspace/reports/q3.csv"}),
+        _ident(("read_file:execute",), role="analyst"),
+        SessionState(session_id="s"),
+    )
+    assert decision.allowed is True
+    assert decision.policy_name == "test.allow_all"
+
+
+@pytest.mark.parametrize(
+    ("url", "policy_name"),
+    [
+        ("http://169.254.169.254/latest/meta-data/", "atlas.egress.ssrf_private_network_block"),
+        ("http://2130706433/", "atlas.egress.ssrf_private_network_block"),
+        ("file:///etc/passwd", "atlas.egress.scheme_not_allowed"),
+    ],
+)
+def test_network_stage_blocks_before_backend(url, policy_name):
+    decision = _fs_net_pipe().evaluate(
+        _call("fetch_url", {"url": url}),
+        _ident(("fetch_url:execute",), role="analyst"),
+        SessionState(session_id="s"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name == policy_name
+
+
+def test_network_stage_allows_public_url():
+    decision = _fs_net_pipe().evaluate(
+        _call("fetch_url", {"url": "https://example.com/data.json"}),
+        _ident(("fetch_url:execute",), role="analyst"),
+        SessionState(session_id="s"),
+    )
+    assert decision.allowed is True
+    assert decision.policy_name == "test.allow_all"
+
+
+@pytest.mark.parametrize(
+    ("tool", "args", "policy_name"),
+    [
+        ("read_file", {"path": "../../etc/passwd"}, "atlas.fs.path_traversal"),
+        ("fetch_url", {"url": "http://169.254.169.254/"}, "atlas.egress.ssrf_private_network_block"),
+    ],
+)
+def test_fs_and_net_guards_end_to_end_via_facade(tool, args, policy_name):
+    """Same policy_name as before the branches were extracted, now via the facade."""
+    ev = PolicyEvaluator()
+    decision = ev.evaluate_tool_call(
+        user=UserIdentity(user_id="u1", scopes=[f"{tool}:execute"]),
+        agent=AgentIdentity(agent_id="a1", role="analyst"),
+        tool=tool,
+        args=args,
+        session=SessionState(session_id="s"),
+    )
+    assert decision.outcome == DecisionOutcome.DENY
+    assert decision.policy_name == policy_name
+
+
+def test_fs_guard_now_precedes_rbac_scope_check():
+    """PR3 precedence change: traversal + missing scope -> fs guard wins."""
+    ev = PolicyEvaluator()
+    decision = ev.evaluate_tool_call(
+        user=UserIdentity(user_id="u1", scopes=[]),
+        agent=AgentIdentity(agent_id="a1", role="analyst"),
+        tool="read_file",
+        args={"path": "../../etc/passwd"},
+        session=SessionState(session_id="s"),
+    )
+    assert decision.allowed is False
+    assert decision.policy_name == "atlas.fs.path_traversal"

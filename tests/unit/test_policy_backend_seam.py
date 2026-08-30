@@ -97,12 +97,6 @@ _PARITY_CASES = [
      {"query": "DROP TABLE users;"}),
     ("sql_limit_rewrite", None, ["sql_query:execute"], "analyst", "sql_query",
      {"query": "SELECT * FROM orders"}),
-    ("ssrf_metadata", None, ["fetch_url:execute"], "analyst", "fetch_url",
-     {"url": "http://169.254.169.254/latest/meta-data/"}),
-    ("ssrf_decimal_ip", None, ["fetch_url:execute"], "analyst", "fetch_url",
-     {"url": "http://2130706433/"}),
-    ("path_traversal", None, ["read_file:execute"], "analyst", "read_file",
-     {"path": "../../etc/passwd"}),
     ("missing_scope", None, [], "analyst", "sql_query",
      {"query": "SELECT 1;"}),
     ("step_up_required", None, ["execute_payment:execute"], "operator", "execute_payment",
@@ -111,9 +105,10 @@ _PARITY_CASES = [
      {}),
     ("unmapped_tool_allow", None, ["some_custom_tool:execute"], "analyst", "some_custom_tool",
      {"foo": "bar"}),
-    # NB: shell-command AST inspection moved to a PolicyPipeline pre-stage in
-    # milestone 1 / PR2, so it is no longer part of the backend's decision --
-    # its parity is covered by tests/unit/test_pipeline_stages.py instead.
+    # NB: shell-command AST (PR2), filesystem containment and network/SSRF
+    # (PR3) moved to PolicyPipeline pre-stages, so they are no longer part of
+    # the backend's decision -- their parity is covered by
+    # tests/unit/test_pipeline_stages.py instead.
 ]
 
 

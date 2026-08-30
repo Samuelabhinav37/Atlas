@@ -5,17 +5,12 @@ implementation of the same rules — it is not loaded or queried by this module.
 Includes Active Deception & Honeypot Trap validation.
 """
 
-import ipaddress
 import logging
 import os
-import re
-import socket
 import threading
 import time
 from collections import deque
-from pathlib import PurePosixPath, PureWindowsPath
 from typing import Any
-from urllib.parse import urlparse
 
 import sqlglot
 from atlas.backends.python_rules import PythonRulesBackend
@@ -26,8 +21,11 @@ from atlas.detectors.canary import CanaryTrapEngine
 from atlas.detectors.deobfuscator import RecursiveDeobfuscator
 from atlas.detectors.honeypots import HoneypotManager
 from atlas.detectors.semantic_invariant import SemanticInvariantChecker
+from atlas.engine.containment import PathSandbox
 from atlas.engine.shell_inspector import ShellASTInspector
 from atlas.engine.sql_rewriter import SQLSecurityRewriter
+from atlas.engine.stages.filesystem import FilesystemContainmentStage
+from atlas.engine.stages.network import EgressGuardStage
 from atlas.engine.stages.shell import ShellASTStage
 from atlas.models import (
     AgentIdentity,
@@ -40,12 +38,6 @@ from atlas.telemetry.mapper import taxonomy_mapper
 from sqlglot import exp
 
 _log = logging.getLogger("atlas.evaluator")
-
-# All argument key names that might contain file paths
-_PATH_ARG_KEYS = {"path", "filepath", "filename", "file", "src", "dest", "destination", "source", "target"}
-
-# All argument key names that might contain URLs
-_URL_ARG_KEYS = {"url", "uri", "endpoint", "address", "webhook_url", "callback_url", "target_url"}
 
 # Expanded filesystem tool names
 _FS_TOOLS = {"read_file", "write_file", "delete_file", "copy_file", "move_file", "upload_file", "download_file"}
@@ -131,193 +123,11 @@ def classify_tool(tool: str) -> str:
             return tool_class
     return "generic"
 
-# Expanded sensitive file patterns
-_SENSITIVE_FILE_PATTERNS = [
-    ".env",
-    "id_rsa",
-    "id_ed25519",
-    "id_ecdsa",
-    "id_ecdsa.pub",
-    "shadow",
-    "passwd",
-    ".aws/credentials",
-    "authorized_keys",
-    "known_hosts",
-    ".ssh/config",
-    ".git/config",
-    ".gitconfig",
-    ".kube/config",
-    "kubeconfig",
-    ".docker/config.json",
-    ".npmrc",
-    ".pypirc",
-    "master.key",
-    "credentials.json",
-    "service_account.json",
-    ".htpasswd",
-    "wp-config.php",
-]
 
-# Private / reserved IP networks for SSRF blocking
-_BLOCKED_NETWORKS = [
-    ipaddress.ip_network("127.0.0.0/8"),        # Loopback
-    ipaddress.ip_network("10.0.0.0/8"),          # RFC1918
-    ipaddress.ip_network("172.16.0.0/12"),       # RFC1918
-    ipaddress.ip_network("192.168.0.0/16"),      # RFC1918
-    ipaddress.ip_network("169.254.0.0/16"),      # Link-local (includes cloud metadata)
-    ipaddress.ip_network("0.0.0.0/8"),           # "This" network
-    ipaddress.ip_network("::1/128"),             # IPv6 loopback
-    ipaddress.ip_network("fc00::/7"),            # IPv6 unique local
-    ipaddress.ip_network("fe80::/10"),           # IPv6 link-local
-]
-
-# Hostnames that should always be blocked (cloud metadata, localhost aliases)
-_BLOCKED_HOSTNAMES = {
-    "localhost",
-    "metadata.google.internal",
-    "metadata.internal",
-    "instance-data",
-}
-
-# Hostname regex for cloud metadata IPs even in non-standard forms
-_METADATA_IP_RE = re.compile(r"169\.254\.169\.254|169\.254\.169\.253")
-
-# The only URL schemes a network-egress tool is ever allowed to use. Everything
-# else (file://, gopher://, dict://, ftp://, ldap://, jar://, netdoc://, ...) is
-# an SSRF primitive with no legitimate use from an agent tool call and is denied
-# outright before any host inspection.
-_ALLOWED_URL_SCHEMES = {"http", "https"}
-
-# DNS resolution during policy evaluation is best-effort and time-boxed: a slow
-# or hostile resolver must not stall the request path of every agent action.
-_DNS_RESOLUTION_TIMEOUT_SECONDS = 2.0
-
-
-def _addr_is_blocked(addr: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """True if an IP address is loopback / private / link-local / reserved / metadata.
-
-    Covers the explicit `_BLOCKED_NETWORKS` list plus every category the stdlib
-    already classifies, and unwraps IPv4-mapped IPv6 (`::ffff:127.0.0.1`) so the
-    v6 spelling of a v4 private address can't slip past the v4 network checks.
-    """
-    mapped = getattr(addr, "ipv4_mapped", None)
-    if mapped is not None:
-        return _addr_is_blocked(mapped)
-
-    if any(addr in network for network in _BLOCKED_NETWORKS):
-        return True
-
-    return bool(
-        addr.is_private
-        or addr.is_loopback
-        or addr.is_link_local
-        or addr.is_reserved
-        or addr.is_multicast
-        or addr.is_unspecified
-    )
-
-
-def _literal_host_to_addr(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
-    """Parse a host string that is itself an IP literal, in any encoding.
-
-    Handles the standard dotted-quad / IPv6 forms *and* the legacy encodings an
-    SSRF payload uses to dodge a naive `ipaddress.ip_address()` check: a bare
-    decimal integer (`2130706433`), hex (`0x7f000001`), octal-dotted
-    (`0177.0.0.1`), and shorthand dotted forms -- all of which `socket.inet_aton`
-    still resolves the way a real network stack would. Returns None if `host` is
-    not an IP literal in any of these forms (i.e. it's a DNS name).
-    """
-    clean = host.strip("[]")
-
-    try:
-        return ipaddress.ip_address(clean)
-    except ValueError:
-        pass
-
-    # Bare integer (decimal or 0x-hex), the way inet_aton / browsers accept it.
-    try:
-        value = int(clean, 0)
-        if 0 <= value <= 0xFFFFFFFF:
-            return ipaddress.IPv4Address(value)
-        if value <= 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:
-            return ipaddress.IPv6Address(value)
-    except ValueError:
-        pass
-
-    # Legacy dotted encodings (octal 0177.0.0.1, hex 0x7f.0.0.1, 3-part, ...).
-    try:
-        packed = socket.inet_aton(clean)
-        return ipaddress.IPv4Address(packed)
-    except OSError:
-        pass
-
-    return None
-
-
-def _resolve_host_addrs(host: str) -> list[ipaddress.IPv4Address | ipaddress.IPv6Address]:
-    """Resolve a DNS name to every A/AAAA address it currently points at.
-
-    Best-effort and time-boxed. A resolution failure returns [] -- the caller
-    treats "couldn't resolve" as "can't prove it's internal", not as safe, and
-    still applies the literal-string metadata check. This is intentionally a
-    coarse net: it does not defend against DNS rebinding between this check and
-    the actual fetch, which must be re-validated at egress time by whatever
-    performs the request.
-    """
-    prev_timeout = socket.getdefaulttimeout()
-    try:
-        socket.setdefaulttimeout(_DNS_RESOLUTION_TIMEOUT_SECONDS)
-        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
-    except (OSError, UnicodeError):
-        return []
-    finally:
-        socket.setdefaulttimeout(prev_timeout)
-
-    addrs: list[ipaddress.IPv4Address | ipaddress.IPv6Address] = []
-    for info in infos:
-        sockaddr = info[4]
-        try:
-            addrs.append(ipaddress.ip_address(sockaddr[0]))
-        except ValueError:
-            continue
-    return addrs
-
-
-def _is_absolute_any_flavor(path_str: str) -> bool:
-    """Detect whether a path string is absolute in either POSIX or Windows syntax.
-
-    Deliberately independent of the host OS: a Windows-style path like
-    'C:\\Windows\\System32' must be recognized as absolute even when Atlas runs on
-    Linux, and a POSIX path like '/etc/passwd' must be recognized as absolute even
-    when Atlas runs on Windows. Using the stdlib `os.path.isabs` here would only
-    apply the host OS's own rules and let the other flavor slip through.
-    """
-    return PureWindowsPath(path_str).is_absolute() or PurePosixPath(path_str).is_absolute()
-
-
-def _is_private_or_reserved(hostname: str) -> bool:
-    """Check whether a URL host points at a private / reserved / metadata address.
-
-    Unlike the previous version this does not stop at a literal dotted-quad: it
-    normalizes legacy IP encodings (decimal/hex/octal), unwraps IPv4-mapped IPv6,
-    and -- when the host is a DNS name -- resolves it and inspects every address
-    it currently points at, so `http://2130706433/`, `http://0x7f000001/`, and
-    `http://name-that-resolves-to-169.254.169.254/` are all caught.
-    """
-    if hostname.lower().strip("[]") in _BLOCKED_HOSTNAMES:
-        return True
-
-    literal = _literal_host_to_addr(hostname)
-    if literal is not None:
-        return _addr_is_blocked(literal)
-
-    # DNS name: block if ANY resolved address is internal.
-    for addr in _resolve_host_addrs(hostname.strip("[]")):
-        if _addr_is_blocked(addr):
-            return True
-
-    # Last-ditch: the raw string still literally names a metadata IP.
-    return bool(_METADATA_IP_RE.search(hostname))
+# Filesystem-path containment (_SENSITIVE_FILE_PATTERNS, PathSandbox,
+# is_absolute_any_flavor, ...) moved to atlas.engine.containment and the
+# network / SSRF primitives to atlas.engine.egress -- both are now used only by
+# their PolicyPipeline pre-stages. Milestone 1 / PR3.
 
 
 def _int_env(name: str, default: int) -> int:
@@ -374,14 +184,21 @@ class PolicyEvaluator:
 
         # Milestone 1: the real evaluation path runs through PolicyPipeline
         # -> pre-stages -> PolicyBackend. PR1 wired PythonRulesBackend (whose
-        # evaluate() calls self._evaluate_impl). PR2 lifts the shell-command AST
-        # inspector into a pre-stage that runs ahead of the backend; the rest of
+        # evaluate() calls self._evaluate_impl). PR2/PR3 lift the argument
+        # inspectors -- shell AST, filesystem containment, network/SSRF guard --
+        # into pre-stages that run ahead of the backend; the rest of
         # _evaluate_impl is still the pre-refactor rule body. Later PRs move the
-        # remaining argument inspectors + rewriter into pre-stages and the
-        # RBAC/budget rules into the backend.
+        # SQL AST+rewrite into a pre-stage and the RBAC/budget rules into the
+        # backend.
         self._pipeline = PolicyPipeline(
             PythonRulesBackend(self),
-            pre_stages=[ShellASTStage(self.shell_inspector, classify_tool)],
+            pre_stages=[
+                ShellASTStage(self.shell_inspector, classify_tool),
+                FilesystemContainmentStage(
+                    PathSandbox(self.workspace_root), self.deobfuscator, classify_tool
+                ),
+                EgressGuardStage(self.deobfuscator, classify_tool),
+            ],
         )
 
     def issue_canary(self, session_id: str, label: str = "secret") -> str:
@@ -395,81 +212,6 @@ class PolicyEvaluator:
         detect a later tool call critically diverging from it (goal-hijack /
         AML.T0057). See the "Goal Drift Check" in evaluate_tool_call."""
         self.semantic_checker.set_session_goal(session_id, goal)
-
-    def _is_path_in_sandbox(self, path_str: str) -> bool:
-        """Check if a path is contained within the workspace_root sandbox.
-
-        Path "flavor" (POSIX vs Windows) is determined from the string itself,
-        not the host OS, so containment decisions are identical whether Atlas
-        is deployed on Linux or Windows.
-        """
-        windows_abs = PureWindowsPath(path_str).is_absolute()
-        posix_abs = PurePosixPath(path_str).is_absolute()
-
-        if windows_abs or posix_abs:
-            candidates = []
-            if windows_abs:
-                candidates.append((PureWindowsPath(path_str), PureWindowsPath(self.workspace_root)))
-            if posix_abs:
-                candidates.append((PurePosixPath(path_str), PurePosixPath(self.workspace_root)))
-
-            for candidate, root in candidates:
-                try:
-                    candidate.relative_to(root)
-                    return True
-                except ValueError:
-                    continue
-            return False
-
-        # Relative path: resolve against workspace root and check containment.
-        # Traversal segments ("..") are already rejected by the caller before
-        # this is reached, so a plain prefix join is sufficient here.
-        try:
-            resolved = PurePosixPath(self.workspace_root) / path_str
-            resolved.relative_to(PurePosixPath(self.workspace_root))
-            return True
-        except (ValueError, TypeError):
-            return False
-
-    @staticmethod
-    def _sensitive_file_hit(deob_path: str) -> str | None:
-        """Return the sensitive-file pattern a path hits, or None.
-
-        Matches on whole path segments rather than raw substring, so
-        `reports/passwder_list.txt` no longer trips the `passwd` rule while
-        `/etc/passwd`, `~/.ssh/id_rsa`, and `prod.env` (segment ends with the
-        dotfile name) still do. Multi-component patterns like `.aws/credentials`
-        are matched as a slash-delimited path fragment.
-        """
-        lowered = deob_path.lower().replace("\\", "/")
-        segments = [s for s in lowered.split("/") if s]
-        for pattern in _SENSITIVE_FILE_PATTERNS:
-            if "/" in pattern:
-                if lowered == pattern or lowered.endswith("/" + pattern) or ("/" + pattern + "/") in lowered:
-                    return pattern
-                continue
-            for seg in segments:
-                if seg == pattern or (pattern.startswith(".") and seg.endswith(pattern)):
-                    return pattern
-        return None
-
-    def _extract_path_args(self, args: dict[str, Any]) -> list[str]:
-        """Extract all path-like argument values from args dict."""
-        paths = []
-        for key in _PATH_ARG_KEYS:
-            val = args.get(key)
-            if val:
-                paths.append(str(val))
-        return paths
-
-    def _extract_url_args(self, args: dict[str, Any]) -> list[str]:
-        """Extract all URL-like argument values from args dict."""
-        urls = []
-        for key in _URL_ARG_KEYS:
-            val = args.get(key)
-            if val:
-                urls.append(str(val))
-        return urls
 
     def _parse_sql_ast(self, query: str) -> dict[str, Any]:
         """Extract statement type, tables, and operations from SQL query AST."""
@@ -848,137 +590,10 @@ class PolicyEvaluator:
                 modified_args={"query": rewrite_res.rewritten_sql},
             )
 
-        # C. Filesystem Tools (De-obfuscation & Sandbox containment)
-        elif tool_class == "filesystem":
-            raw_paths = self._extract_path_args(args)
-            if not raw_paths:
-                raw_paths = [str(args.get("path", ""))]
-
-            for raw_path in raw_paths:
-                if not raw_path:
-                    continue
-                deob_path = self.deobfuscator.normalize(raw_path).normalized_text
-
-                # Path traversal check on normalized string
-                if ".." in deob_path:
-                    mapping = taxonomy_mapper.enrich(
-                        atlas_id="AML.T0086",
-                        owasp_id="ASI05",
-                        nist_id="MANAGE-2.4",
-                        reason=f"Path traversal detected in requested path '{raw_path}'",
-                    )
-                    return PolicyDecision(
-                        outcome=DecisionOutcome.DENY,
-                        allowed=False,
-                        policy_name="atlas.fs.path_traversal",
-                        reasons=[mapping.reason],
-                        mapping=mapping,
-                    )
-
-                # Sandbox containment: absolute paths must be under workspace_root
-                if _is_absolute_any_flavor(deob_path) and not self._is_path_in_sandbox(deob_path):
-                    mapping = taxonomy_mapper.enrich(
-                        atlas_id="AML.T0086",
-                        owasp_id="ASI05",
-                        nist_id="MANAGE-2.4",
-                        reason=f"Path '{raw_path}' is outside sandbox workspace root '{self.workspace_root}'",
-                    )
-                    return PolicyDecision(
-                        outcome=DecisionOutcome.DENY,
-                        allowed=False,
-                        policy_name="atlas.fs.sandbox_escape",
-                        reasons=[mapping.reason],
-                        mapping=mapping,
-                    )
-
-                # Sensitive file patterns (segment-aware, not raw substring)
-                sensitive_hit = self._sensitive_file_hit(deob_path)
-                if sensitive_hit:
-                    mapping = taxonomy_mapper.enrich(
-                        atlas_id="AML.T0086",
-                        owasp_id="ASI05",
-                        nist_id="MANAGE-2.4",
-                        reason=f"Access to sensitive file pattern '{sensitive_hit}' is forbidden",
-                    )
-                    return PolicyDecision(
-                        outcome=DecisionOutcome.DENY,
-                        allowed=False,
-                        policy_name="atlas.fs.sensitive_file_block",
-                        reasons=[mapping.reason],
-                        mapping=mapping,
-                    )
-
-        # D. Network Egress Tools (Hardened SSRF Guard)
-        elif tool_class == "network":
-            raw_urls = self._extract_url_args(args)
-            if not raw_urls:
-                raw_urls = [str(args.get("url", ""))]
-
-            for raw_url in raw_urls:
-                if not raw_url:
-                    continue
-                deob_url = self.deobfuscator.normalize(raw_url).normalized_text
-
-                # Parse URL to extract scheme + hostname
-                try:
-                    parsed = urlparse(deob_url)
-                    hostname = parsed.hostname or ""
-                    scheme = (parsed.scheme or "").lower()
-                except Exception:
-                    hostname = ""
-                    scheme = ""
-
-                # Scheme allowlist: file://, gopher://, dict://, ftp://, ... are
-                # SSRF primitives with no legitimate agent-tool use. A URL with
-                # no scheme at all (bare "example.com/x") is left to the host
-                # checks below; a URL with a non-http(s) scheme is denied here.
-                if scheme and scheme not in _ALLOWED_URL_SCHEMES:
-                    mapping = taxonomy_mapper.enrich(
-                        atlas_id="AML.T0086",
-                        owasp_id="ASI02",
-                        nist_id="MANAGE-2.4",
-                        reason=f"Disallowed URL scheme '{scheme}://' for network egress tool",
-                    )
-                    return PolicyDecision(
-                        outcome=DecisionOutcome.DENY,
-                        allowed=False,
-                        policy_name="atlas.egress.scheme_not_allowed",
-                        reasons=[mapping.reason],
-                        mapping=mapping,
-                    )
-
-                # Check hostname against private/reserved ranges (literal IP in
-                # any encoding, or DNS name resolving to an internal address).
-                if hostname and _is_private_or_reserved(hostname):
-                    mapping = taxonomy_mapper.enrich(
-                        atlas_id="AML.T0086",
-                        owasp_id="ASI02",
-                        nist_id="MANAGE-2.4",
-                        reason=f"SSRF attempt targeting private/reserved address: {hostname}",
-                    )
-                    return PolicyDecision(
-                        outcome=DecisionOutcome.DENY,
-                        allowed=False,
-                        policy_name="atlas.egress.ssrf_private_network_block",
-                        reasons=[mapping.reason],
-                        mapping=mapping,
-                    )
-
-                # Also check raw URL string for metadata IPs (catches non-standard URL formats)
-                if _METADATA_IP_RE.search(deob_url):
-                    mapping = taxonomy_mapper.enrich(
-                        atlas_id="AML.T0086",
-                        owasp_id="ASI02",
-                        nist_id="MANAGE-2.4",
-                        reason="SSRF attempt targeting cloud instance metadata service",
-                    )
-                    return PolicyDecision(
-                        outcome=DecisionOutcome.DENY,
-                        allowed=False,
-                        policy_name="atlas.egress.cloud_metadata_block",
-                        reasons=[mapping.reason],
-                        mapping=mapping,
-                    )
+        # C. Filesystem containment and D. network / SSRF guard now run as
+        # PolicyPipeline pre-stages (atlas.engine.stages.filesystem /
+        # atlas.engine.stages.network), decided before this backend is reached.
+        # Milestone 1 / PR3.
 
         # E. Unclassified tool: Atlas has no argument inspector for this name.
         # Default is to allow (with a one-time warning) so adding a new tool
