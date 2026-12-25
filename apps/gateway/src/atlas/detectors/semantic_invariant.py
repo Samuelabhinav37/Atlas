@@ -73,8 +73,9 @@ class SemanticInvariantChecker:
     between an agent and a destructive action.
     """
 
-    def __init__(self, drift_threshold: float = 0.15):
+    def __init__(self, drift_threshold: float = 0.15, store=None):
         self.drift_threshold = drift_threshold
+        self._store = store
         self._session_goals: dict[str, str] = {}
 
     def _tokenize_and_vectorize(self, text: str) -> Counter:
@@ -160,7 +161,10 @@ class SemanticInvariantChecker:
 
     def set_session_goal(self, session_id: str, goal_prompt: str):
         """Record the initial user prompt / objective for a session."""
-        self._session_goals[session_id] = goal_prompt
+        if self._store is not None:
+            self._store.update("goals", session_id, lambda _: goal_prompt)
+        else:
+            self._session_goals[session_id] = goal_prompt
 
     def check_drift(
         self,
@@ -169,7 +173,8 @@ class SemanticInvariantChecker:
         tool_args: dict[str, Any],
     ) -> GoalDriftResult:
         """Assert that the proposed tool action aligns with the original session goal."""
-        original_goal = self._session_goals.get(session_id)
+        original_goal = (self._store.get("goals", session_id) if self._store is not None
+                         else self._session_goals.get(session_id))
         if not original_goal:
             # If no goal tracked, assume no drift
             return GoalDriftResult(

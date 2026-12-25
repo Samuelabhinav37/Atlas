@@ -24,8 +24,9 @@ _FRAGMENT_STRIP_RE = re.compile(r"[\s\u200b\u200c\u200d\ufeff]")
 class CanaryTrapEngine:
     """Manages active session canary tokens and checks if agents attempt to leak them."""
 
-    def __init__(self, prefix: str = "ATLAS-CANARY"):
+    def __init__(self, prefix: str = "ATLAS-CANARY", store=None):
         self.prefix = prefix
+        self._store = store
         self._active_canaries: dict[str, set[str]] = {}  # session_id -> set of canaries
         self._deobfuscator = RecursiveDeobfuscator()
 
@@ -33,6 +34,15 @@ class CanaryTrapEngine:
         """Generate and track a unique canary token for a session."""
         random_suffix = secrets.token_hex(6).upper()
         token = f"{self.prefix}-{label.upper()}-{random_suffix}"
+        if self._store is not None:
+            def add(existing):
+                values = existing or []
+                if len(values) >= 1000:
+                    from atlas.state import StateUnavailable
+                    raise StateUnavailable("Session canary limit exceeded")
+                return [*values, token]
+            self._store.update("canaries", session_id, add)
+            return token
         if session_id not in self._active_canaries:
             self._active_canaries[session_id] = set()
         self._active_canaries[session_id].add(token)
@@ -44,7 +54,9 @@ class CanaryTrapEngine:
         Applies deobfuscation, case-insensitive matching, and fragment detection
         to catch encoded/split/obfuscated canary exfiltration attempts.
         """
-        if not text or session_id not in self._active_canaries:
+        tokens = (self._store.get("canaries", session_id) if self._store is not None
+                  else self._active_canaries.get(session_id))
+        if not text or not tokens:
             return CanaryLeakResult(leaked=False, canary_token=None, description="No canary present")
 
         # Deobfuscate the outbound text (decode base64, URL encoding, hex, unicode)
@@ -53,7 +65,7 @@ class CanaryTrapEngine:
         # Prepare stripped version for fragment detection (remove spaces, zero-width chars)
         stripped_text = _FRAGMENT_STRIP_RE.sub("", normalized_text).upper()
 
-        for token in self._active_canaries[session_id]:
+        for token in tokens:
             token_upper = token.upper()
             stripped_token = _FRAGMENT_STRIP_RE.sub("", token_upper)
 
@@ -85,4 +97,7 @@ class CanaryTrapEngine:
 
     def clear_session(self, session_id: str):
         """Remove canaries when session ends."""
-        self._active_canaries.pop(session_id, None)
+        if self._store is not None:
+            self._store.update("canaries", session_id, lambda _: [], ttl=1)
+        else:
+            self._active_canaries.pop(session_id, None)

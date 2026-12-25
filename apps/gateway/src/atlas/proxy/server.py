@@ -12,6 +12,7 @@ from typing import Any
 import httpx
 from atlas.audit.ledger import AuditLedger
 from atlas.auth.delegation import AgentDelegationManager
+from atlas.auth.signing import algorithm, public_jwks
 from atlas.auth.step_up import ChallengeStatus, StepUpAuthManager
 from atlas.auth.tokens import InvalidTokenError, issue_user_token, verify_user_token
 from atlas.detectors.canary import CanaryTrapEngine
@@ -24,7 +25,15 @@ from atlas.models import (
     SessionState,
     UserIdentity,
 )
+from atlas.proxy.authzen import AuthorizationRequest
+from atlas.proxy.chat_stream import stream_chat
+from atlas.proxy.mcp import MCPProxyInterceptor
+from atlas.proxy.mcp_http import forward_mcp
+from atlas.proxy.providers import proxy_provider
+from atlas.proxy.request_budget import reserve_request
+from atlas.state import StateUnavailable
 from atlas.telemetry.mapper import taxonomy_mapper
+from atlas.telemetry.otlp import parse_traceparent, trace_context
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -37,6 +46,11 @@ app = FastAPI(
     description="Runtime Policy Enforcement Gateway mapping to MITRE ATLAS & OWASP Agentic Top 10",
     version="0.1.0",
 )
+
+
+@app.exception_handler(StateUnavailable)
+async def state_unavailable_handler(request, exc):
+    return JSONResponse(status_code=503, content={"detail": "Security state could not be verified"})
 
 # Reject oversized request bodies before they reach any handler. Every argument
 # value is run through recursive de-obfuscation + sqlglot/bashlex parsing, whose
@@ -58,7 +72,17 @@ async def _limit_request_body_size(request: Request, call_next):
                 )
         except ValueError:
             return JSONResponse(status_code=400, content={"detail": "Invalid Content-Length header"})
-    return await call_next(request)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > _MAX_REQUEST_BYTES:
+            return JSONResponse(status_code=413, content={"detail": "Request body exceeds inspection limit"})
+    request._body = bytes(body)
+    context_token = trace_context.set(parse_traceparent(request.headers.get("traceparent")))
+    try:
+        return await call_next(request)
+    finally:
+        trace_context.reset(context_token)
 
 # Core Components
 evaluator = PolicyEvaluator()
@@ -66,7 +90,7 @@ audit_ledger = AuditLedger(log_file=os.environ.get("ATLAS_AUDIT_LOG", "atlas_aud
 injection_detector = PromptInjectionDetector()
 inter_tool_scrubber = InterToolScrubber()
 canary_engine = CanaryTrapEngine()
-step_up_manager = StepUpAuthManager()
+step_up_manager = StepUpAuthManager(store=evaluator.state_store)
 delegation_manager = AgentDelegationManager()
 
 # Upstream LLM provider for /v1/chat/completions -- any OpenAI-compatible
@@ -93,7 +117,9 @@ async def get_verified_user(
     lets any caller self-grant arbitrary privileges.
     """
     try:
-        return verify_user_token(credentials.credentials)
+        user = verify_user_token(credentials.credentials)
+        reserve_request(evaluator.state_store, user)
+        return user
     except InvalidTokenError as e:
         raise HTTPException(status_code=401, detail=f"Invalid or expired token: {e}") from e
 
@@ -113,6 +139,22 @@ def _require_scope(user: UserIdentity, scope: str) -> None:
         raise HTTPException(status_code=403, detail=f"Caller lacks required scope: {scope}")
 
 
+def _validate_agent_role(user, agent):
+    if agent.role == "admin" and "admin" not in user.roles and "admin:all" not in user.scopes:
+        raise HTTPException(403, "Administrative agent role requires verified administrative authority")
+
+
+def _session_key(user, session_id):
+    return json.dumps([user.tenant_id, user.user_id, session_id], separators=(",", ":"))
+
+
+def _visible_challenge(challenge_id, user):
+    challenge = step_up_manager.get_challenge(challenge_id)
+    if challenge is None or challenge.tenant_id != user.tenant_id:
+        raise HTTPException(404, "Challenge not found")
+    return challenge
+
+
 class EvaluateToolRequest(BaseModel):
     agent: AgentIdentity
     tool: str
@@ -121,6 +163,16 @@ class EvaluateToolRequest(BaseModel):
     trace_id: str | None = None
     delegation_token: str | None = None
     step_up_challenge_id: str | None = None
+
+
+@app.post("/mcp")
+async def mcp_gateway(request: Request, user: UserIdentity = Depends(get_verified_user)):
+    try:
+        message = await request.json()
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(400, "Invalid MCP JSON") from exc
+    interceptor = MCPProxyInterceptor(evaluator=evaluator, scrubber=inter_tool_scrubber, audit_ledger=audit_ledger)
+    return await forward_mcp(message, request, user, interceptor)
 
 
 class DelegateTaskRequest(BaseModel):
@@ -151,6 +203,8 @@ class ChatMessage(BaseModel):
     role: str
     content: str | None = None
     tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
 
 
 class ChatCompletionRequest(BaseModel):
@@ -159,6 +213,7 @@ class ChatCompletionRequest(BaseModel):
     tools: list[dict[str, Any]] | None = None
     temperature: float | None = 0.7
     session_id: str | None = None
+    stream: bool = False
 
 
 @app.get("/v1/health")
@@ -169,6 +224,13 @@ async def health():
         "version": "0.1.0",
         "frameworks": ["MITRE ATLAS 2026.1", "OWASP Agentic Top 10 (2026)", "NIST AI RMF / CAISI"],
     }
+
+
+@app.get("/.well-known/jwks.json")
+async def jwks():
+    if algorithm() != "ES256":
+        raise HTTPException(404, "Public signing keys are not configured")
+    return public_jwks()
 
 
 @app.post("/v1/agent/delegate")
@@ -208,6 +270,7 @@ async def evaluate_action(req: EvaluateToolRequest, user: UserIdentity = Depends
     a genuinely APPROVED StepUpChallenge matching this exact user/agent/tool/arguments
     -- a client cannot self-declare its own session as already approved.
     """
+    _validate_agent_role(user, req.agent)
     trace_id = req.trace_id or f"tr_{secrets.token_hex(6)}"
     decision_user = user
 
@@ -258,6 +321,7 @@ async def evaluate_action(req: EvaluateToolRequest, user: UserIdentity = Depends
             challenge is not None
             and challenge.status == ChallengeStatus.APPROVED
             and challenge.user_id == user.user_id
+            and challenge.tenant_id == user.tenant_id
             and challenge.agent_id == req.agent.agent_id
             and challenge.tool_name == req.tool
             and challenge.arguments == req.arguments
@@ -272,7 +336,7 @@ async def evaluate_action(req: EvaluateToolRequest, user: UserIdentity = Depends
         agent=req.agent,
         tool=req.tool,
         args=req.arguments,
-        session=req.session,
+        session=req.session.model_copy(update={"session_id": _session_key(user, req.session.session_id)}),
         step_up_verified=step_up_verified,
     )
 
@@ -284,6 +348,7 @@ async def evaluate_action(req: EvaluateToolRequest, user: UserIdentity = Depends
             agent_id=req.agent.agent_id,
             tool_name=req.tool,
             arguments=req.arguments,
+            tenant_id=user.tenant_id,
         )
         challenge_id = challenge.challenge_id
 
@@ -314,6 +379,32 @@ async def evaluate_action(req: EvaluateToolRequest, user: UserIdentity = Depends
     }
 
 
+@app.post("/access/v1/evaluation")
+async def authzen_evaluation(req: AuthorizationRequest, user: UserIdentity = Depends(get_verified_user)):
+    if req.subject.type != "user" or req.subject.id != user.user_id:
+        raise HTTPException(403, "Subject must match the verified caller")
+    if req.action.name != "execute" or req.resource.type != "tool":
+        raise HTTPException(400, "Atlas supports execute actions on tool resources")
+    arguments = req.resource.properties.get("arguments", {})
+    if not isinstance(arguments, dict):
+        raise HTTPException(400, "Tool arguments must be an object")
+    session_id = req.context.get("session_id", "authzen-default")
+    if not isinstance(session_id, str) or not session_id:
+        raise HTTPException(400, "Session ID must be a nonempty string")
+    decision = await evaluate_action(EvaluateToolRequest(
+        agent=AgentIdentity(agent_id="authzen-client", role="analyst"), tool=req.resource.id,
+        arguments=arguments, session=SessionState(session_id=session_id),
+    ), user=user)
+    # AuthZEN decision alone cannot express mandatory argument rewrites. Require
+    # explicit Atlas-obligation support before returning true for a rewritten call.
+    rewritten = decision.get("modified_args")
+    accepts_obligations = req.context.get("atlas_accept_modified_arguments") is True
+    return {"decision": decision["allowed"] and (not rewritten or accepts_obligations),
+            "context": {"atlas": {"policy_name": decision["policy_name"],
+                "outcome": decision["decision"], "modified_arguments": rewritten,
+                "obligations_required": bool(rewritten), "challenge_id": decision.get("challenge_id")}}}
+
+
 @app.get("/v1/auth/step-up/pending")
 async def list_pending_step_up(approver: UserIdentity = Depends(require_step_up_approver)):
     """List active pending Human-In-The-Loop approval challenges.
@@ -326,7 +417,7 @@ async def list_pending_step_up(approver: UserIdentity = Depends(require_step_up_
     every user and tenant.
     """
     pending = step_up_manager.get_pending_challenges()
-    return {"pending_challenges": [vars(c) for c in pending]}
+    return {"pending_challenges": [vars(c) for c in pending if c.tenant_id == approver.tenant_id]}
 
 
 @app.post("/v1/auth/step-up/approve/{challenge_id}")
@@ -339,6 +430,7 @@ async def approve_step_up_challenge(
     step_up:approve scope -- the caller that triggered the challenge cannot
     self-approve it by supplying an approver name in the request body.
     """
+    _visible_challenge(challenge_id, approver)
     success = step_up_manager.approve_challenge(challenge_id, approver.user_id)
     if not success:
         raise HTTPException(status_code=404, detail="Challenge not found or not pending")
@@ -350,6 +442,7 @@ async def reject_step_up_challenge(
     challenge_id: str, approver: UserIdentity = Depends(require_step_up_approver)
 ):
     """Reject a pending human approval challenge."""
+    _visible_challenge(challenge_id, approver)
     success = step_up_manager.reject_challenge(challenge_id, approver.user_id)
     if not success:
         raise HTTPException(status_code=404, detail="Challenge not found or not pending")
@@ -364,7 +457,7 @@ async def set_session_goal(req: SessionGoalRequest, user: UserIdentity = Depends
     atlas.detectors.semantic_invariant.SemanticInvariantChecker and
     evaluate_tool_call's "Goal Drift Check". Call this once per session
     before evaluating tool calls, with the user's original request/prompt."""
-    evaluator.set_session_goal(req.session_id, req.goal)
+    evaluator.set_session_goal(_session_key(user, req.session_id), req.goal)
     return {"session_id": req.session_id, "status": "goal_tracked"}
 
 
@@ -376,7 +469,7 @@ async def issue_canary(req: CanaryIssueRequest, user: UserIdentity = Depends(get
     tool call's arguments for this token reappearing and DENYs on a match --
     see atlas.detectors.canary.CanaryTrapEngine and atlas.engine.evaluator's
     "Canary Token Exfiltration Check"."""
-    token = evaluator.issue_canary(req.session_id, label=req.label)
+    token = evaluator.issue_canary(_session_key(user, req.session_id), label=req.label)
     return {"canary_token": token, "session_id": req.session_id}
 
 
@@ -427,6 +520,7 @@ async def proxy_chat_completion(
 
     trace_id = f"tr_{secrets.token_hex(6)}"
     agent = AgentIdentity(agent_id=x_agent_id, role=x_agent_role)
+    _validate_agent_role(user, agent)
     session_id = req.session_id or trace_id
 
     # 1. Ingress prompt inspection
@@ -464,7 +558,7 @@ async def proxy_chat_completion(
     # 2. Track this session's original goal for the Goal Drift Check.
     first_user_msg = next((m.content for m in req.messages if m.role == "user" and m.content), "")
     if first_user_msg:
-        evaluator.set_session_goal(session_id, first_user_msg)
+        evaluator.set_session_goal(_session_key(user, session_id), first_user_msg)
 
     if not _UPSTREAM_API_KEY:
         raise HTTPException(
@@ -486,6 +580,16 @@ async def proxy_chat_completion(
     if req.tools:
         upstream_payload["tools"] = req.tools
 
+    if req.stream:
+        async def authorize_stream_call(tool_name, arguments):
+            return await evaluate_action(EvaluateToolRequest(
+                agent=agent, tool=tool_name, arguments=arguments,
+                session=SessionState(session_id=session_id), trace_id=trace_id,
+            ), user=user)
+
+        return stream_chat(f"{_UPSTREAM_BASE_URL}/chat/completions", _UPSTREAM_API_KEY,
+                           upstream_payload, authorize_stream_call)
+
     try:
         async with httpx.AsyncClient(timeout=30.0) as http_client:
             upstream_resp = await http_client.post(
@@ -497,10 +601,10 @@ async def proxy_chat_completion(
     except httpx.HTTPStatusError as e:
         raise HTTPException(
             status_code=502,
-            detail=f"Upstream model provider returned an error: {e.response.status_code} {e.response.text[:500]}",
+            detail=f"Upstream model provider returned an error: {e.response.status_code}",
         ) from e
     except httpx.RequestError as e:
-        raise HTTPException(status_code=502, detail=f"Failed to reach upstream model provider: {e}") from e
+        raise HTTPException(status_code=502, detail="Failed to reach upstream model provider") from e
 
     upstream_data = upstream_resp.json()
     choice = (upstream_data.get("choices") or [{}])[0]
@@ -520,15 +624,17 @@ async def proxy_chat_completion(
         tool_name = fn.get("name", "")
         try:
             tool_args = json.loads(fn.get("arguments") or "{}")
-        except json.JSONDecodeError:
-            tool_args = {}
+        except (ValueError, TypeError) as exc:
+            raise HTTPException(502, "Upstream proposed malformed tool arguments") from exc
+        if not isinstance(tool_args, dict):
+            raise HTTPException(502, "Upstream tool arguments must be an object")
 
         decision = evaluator.evaluate_tool_call(
             user=user,
             agent=agent,
             tool=tool_name,
             args=tool_args,
-            session=SessionState(session_id=session_id),
+            session=SessionState(session_id=_session_key(user, session_id)),
         )
         audit_ledger.record_decision(
             trace_id=trace_id,
@@ -545,7 +651,7 @@ async def proxy_chat_completion(
         )
 
         if decision.allowed:
-            final_args = decision.modified_args if decision.modified_args else tool_args
+            final_args = {**tool_args, **(decision.modified_args or {})}
             allowed_tool_calls.append({**tc, "function": {**fn, "arguments": json.dumps(final_args)}})
         else:
             blocked_tool_calls.append(
@@ -584,6 +690,33 @@ async def proxy_chat_completion(
             "blocked_tool_calls": blocked_tool_calls,
         },
     }
+
+
+@app.post("/v1/responses")
+async def responses_proxy(request: Request, user: UserIdentity = Depends(get_verified_user)):
+    return await _native_provider("responses", request, user)
+
+
+@app.post("/v1/messages")
+async def messages_proxy(request: Request, user: UserIdentity = Depends(get_verified_user)):
+    return await _native_provider("anthropic", request, user)
+
+
+async def _native_provider(provider, request, user):
+    _require_scope(user, "chat:completions")
+    try:
+        body = await request.json()
+    except (ValueError, RecursionError) as exc:
+        raise HTTPException(400, "Invalid provider request JSON") from exc
+    if not isinstance(body, dict):
+        raise HTTPException(400, "Expected a provider request object")
+    session_id = body.get("session_id", f"provider_{secrets.token_hex(8)}")
+    if not isinstance(session_id, str) or not session_id:
+        raise HTTPException(400, "Session ID must be a nonempty string")
+    async def authorize(call):
+        return await evaluate_action(EvaluateToolRequest(agent=AgentIdentity(agent_id=f"{provider}-client", role="analyst"),
+            tool=call.tool_name, arguments=call.arguments, session=SessionState(session_id=session_id)), user=user)
+    return await proxy_provider(provider, body, authorize, injection_detector, inter_tool_scrubber)
 
 
 @app.get("/v1/audit/receipts")

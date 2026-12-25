@@ -195,8 +195,8 @@ def test_get_backend_rejects_unknown_name():
 
 
 def test_evaluator_honours_policy_backend_arg():
-    with pytest.raises(ValueError, match="opa"):
-        PolicyEvaluator(policy_backend="opa")
+    from atlas.backends.opa import OpaBackend
+    assert isinstance(PolicyEvaluator(policy_backend="opa")._backend, OpaBackend)
 
 
 def test_backend_is_swappable_without_touching_pre_stages():

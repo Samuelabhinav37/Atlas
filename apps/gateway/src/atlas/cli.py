@@ -69,6 +69,22 @@ def verify_audit(
         console.print(f"[bold green][OK] SUCCESS:[/bold green] {message}")
     else:
         console.print(f"[bold red][FAIL] TAMPERING / CORRUPTION DETECTED:[/bold red] {message}")
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def export_checkpoint(
+    log_file: Path = typer.Option(..., help="Ledger to verify and anchor"),
+    endpoint: str = typer.Option(..., help="Operator-managed HTTPS retention receiver"),
+):
+    """Send a signed chain head to independent retention; sends no audit records."""
+    from atlas.audit.export import export_checkpoint as export
+    try:
+        checkpoint = export(AuditLedger(log_file), endpoint)
+    except (RuntimeError, ValueError) as exc:
+        console.print(f"[red]Checkpoint export failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    console.print(f"Checkpoint acknowledged for {checkpoint['count']} receipts")
 
 
 @app.command()

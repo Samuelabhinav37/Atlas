@@ -54,14 +54,9 @@ def _interprocess_lock(lock_path: Path) -> Iterator[None]:
 
             fcntl.flock(fd, fcntl.LOCK_EX)
         except ImportError:
-            try:
-                import msvcrt  # Windows
+            import msvcrt  # Windows
 
-                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
-            except OSError:
-                pass
-        except OSError:
-            pass
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
         yield
     finally:
         with contextlib.suppress(Exception):
@@ -141,6 +136,8 @@ class AuditLedger:
         tmp_path = Path(str(self.checkpoint_file) + ".tmp")
         with open(tmp_path, "w", encoding="utf-8") as f:
             json.dump(checkpoint, f)
+            f.flush()
+            os.fsync(f.fileno())
         tmp_path.replace(self.checkpoint_file)
 
     def _compute_hash(self, prev_hash: str, payload: dict[str, Any]) -> str:
@@ -185,6 +182,9 @@ class AuditLedger:
         }
 
         with self._lock, _interprocess_lock(self.lock_file):
+            valid, _, _ = self.verify_ledger()
+            if not valid:
+                raise RuntimeError("Audit ledger integrity could not be verified; append refused")
             # Re-read the chain tail from disk under the lock so appends from
             # sibling worker processes since this instance last wrote are
             # chained onto, not overwritten.
@@ -212,11 +212,25 @@ class AuditLedger:
             # Write to JSONL
             with open(self.log_file, "a", encoding="utf-8") as f:
                 f.write(receipt.model_dump_json() + "\n")
+                f.flush()
+                os.fsync(f.fileno())
 
             self._last_hash = current_hash
             self._count += 1
             self._write_checkpoint()
         return receipt
+
+    def sealed_checkpoint(self) -> dict[str, Any]:
+        """Capture a verified, signed chain head for independent retention."""
+        with self._lock, _interprocess_lock(self.lock_file):
+            valid, count, _ = self.verify_ledger()
+            if not valid:
+                raise RuntimeError("Audit ledger integrity could not be verified")
+            if not self._hmac_key:
+                raise RuntimeError("Signed checkpoint export requires ATLAS_AUDIT_HMAC_SECRET")
+            last_hash, _ = self._get_latest_state()
+            return {"version": "atlas-checkpoint-v1", "count": count, "last_hash": last_hash,
+                    "hmac": self._checkpoint_signature(last_hash, count)}
 
     def _verify_checkpoint(self, final_hash: str, count: int) -> str | None:
         """Cross-check the log file's actual final state against the sidecar checkpoint.

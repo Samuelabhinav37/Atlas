@@ -23,7 +23,7 @@ from collections.abc import Callable, Sequence
 from atlas.core.identity import Identity
 from atlas.core.interfaces.policy_backend import PolicyBackend
 from atlas.core.ir import NormalizedToolCall
-from atlas.models import PolicyDecision, SessionState
+from atlas.models import DecisionOutcome, PolicyDecision, SessionState
 
 # A stage may either short-circuit (return a PolicyDecision) or pass
 # (return None). Signature kept permissive until PR2 defines the real contract.
@@ -48,6 +48,9 @@ class PolicyPipeline:
         identity: Identity,
         session: SessionState,
     ) -> PolicyDecision:
+        if call.arguments_partial:
+            return PolicyDecision(outcome=DecisionOutcome.DENY, allowed=False,
+                policy_name="atlas.arguments.incomplete", reasons=["Partial tool arguments cannot be authorized"])
         for stage in self._pre_stages:
             decision = stage(call, identity, session)
             if decision is not None:

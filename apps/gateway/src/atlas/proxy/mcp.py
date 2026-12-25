@@ -3,6 +3,7 @@ Model Context Protocol (MCP) JSON-RPC Security Interceptor and Gateway.
 Enforces runtime least-agency policies (via the Python PDP) and inter-tool scrubbing on MCP tool calls.
 """
 
+import copy
 import secrets
 from typing import Any
 
@@ -102,7 +103,7 @@ class MCPProxyInterceptor:
 
         # Inject hardened/rewritten arguments back into the JSON-RPC message
         if decision.modified_args:
-            json_rpc_msg.setdefault("params", {})["arguments"] = decision.modified_args
+            json_rpc_msg.setdefault("params", {})["arguments"] = {**arguments, **decision.modified_args}
 
         return True, None
 
@@ -115,23 +116,37 @@ class MCPProxyInterceptor:
         Intercepts tool execution results returning from the MCP server.
         Scans and sanitizes output for indirect prompt injections and secrets before returning to LLM.
         """
-        result = response_msg.get("result", {})
-        content_items = result.get("content", [])
+        response = copy.deepcopy(response_msg)
 
-        sanitized_items = []
-        for item in content_items:
-            if item.get("type") == "text":
-                raw_text = item.get("text", "")
-                scrub_res = self.scrubber.scrub(tool_name=tool_name, raw_output=raw_text)
-                sanitized_items.append(
-                    {
-                        "type": "text",
-                        "text": scrub_res.sanitized_content,
-                        "atlas_quarantined": scrub_res.quarantine,
-                    }
-                )
-            else:
-                sanitized_items.append(item)
+        def sanitize(value: Any, depth: int = 0) -> Any:
+            if depth > 32:
+                raise ValueError("MCP result exceeds maximum nesting depth")
+            if isinstance(value, str):
+                # The underlying scanner bounds its input. Never silently return an
+                # uninspected suffix (or truncate an otherwise valid tool result).
+                if len(value) > 65536:
+                    raise ValueError("MCP result string exceeds inspection limit")
+                return self.scrubber.scrub(tool_name=tool_name, raw_output=value).sanitized_content
+            if isinstance(value, list):
+                return [sanitize(item, depth + 1) for item in value]
+            if isinstance(value, dict):
+                # Opaque media cannot be inspected by the text scanner.
+                if value.get("type") in ("image", "audio") or "blob" in value:
+                    return {"type": "text", "text": "[ATLAS QUARANTINE: Opaque media requires a media inspector]",
+                            "atlas_quarantined": True}
+                cleaned = {}
+                for key, item in value.items():
+                    if sanitize(key, depth + 1) != key:
+                        raise ValueError("Unsafe MCP result field name")
+                    cleaned[key] = sanitize(item, depth + 1)
+                if value.get("type") == "text" and isinstance(value.get("text"), str):
+                    cleaned["atlas_quarantined"] = self.scrubber.scrub(
+                        tool_name=tool_name, raw_output=value["text"]
+                    ).quarantine
+                return cleaned
+            return value
 
-        response_msg["result"]["content"] = sanitized_items
-        return response_msg
+        for field in ("result", "error"):
+            if field in response:
+                response[field] = sanitize(response[field])
+        return response

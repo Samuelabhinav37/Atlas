@@ -12,6 +12,7 @@ import os
 import time
 
 import jwt
+from atlas.auth.signing import sign, verification_key
 from atlas.models import UserIdentity
 
 _ALGORITHM = "HS256"
@@ -64,24 +65,36 @@ def issue_user_token(
         "iat": now,
         "exp": now + ttl_seconds,
     }
-    return jwt.encode(payload, _signing_key(), algorithm=_ALGORITHM)
+    issuer = os.getenv("ATLAS_JWT_ISSUER")
+    if issuer:
+        payload["iss"] = issuer
+    return sign(payload, _signing_key)
 
 
 def verify_user_token(token: str) -> UserIdentity:
     """Verify a bearer token's signature, expiry, and audience, returning the identity it asserts."""
     try:
+        key, algorithm = verification_key(token, _signing_key)
         payload = jwt.decode(
             token,
-            _signing_key(),
-            algorithms=[_ALGORITHM],
+            key,
+            algorithms=[algorithm],
             audience=_AUDIENCE,
+            issuer=os.getenv("ATLAS_JWT_ISSUER"),
+            options={"require": ["sub", "aud", "exp", "iat"]},
         )
     except jwt.PyJWTError as e:
         raise InvalidTokenError(str(e)) from e
 
     sub = payload.get("sub")
-    if not sub:
+    if not isinstance(sub, str) or not sub:
         raise InvalidTokenError("Token is missing required 'sub' claim")
+    for claim in ("roles", "scopes"):
+        value = payload.get(claim, [])
+        if not isinstance(value, list) or any(not isinstance(item, str) for item in value):
+            raise InvalidTokenError(f"Invalid {claim} claim")
+    if not isinstance(payload.get("tenant_id", "default"), str) or not payload.get("tenant_id", "default"):
+        raise InvalidTokenError("Invalid tenant_id claim")
 
     return UserIdentity(
         user_id=sub,

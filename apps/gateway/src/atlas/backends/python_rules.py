@@ -16,6 +16,7 @@ class does not import the evaluator.
 
 from __future__ import annotations
 
+import json
 import os
 import threading
 import time
@@ -64,11 +65,13 @@ class PythonRulesBackend:
         deobfuscator: RecursiveDeobfuscator,
         sql_rewriter: SQLSecurityRewriter,
         honeypot_manager: HoneypotManager,
+        store=None,
     ) -> None:
         self._semantic_checker = semantic_checker
         self._deobfuscator = deobfuscator
         self._sql_rewriter = sql_rewriter
         self._honeypot_manager = honeypot_manager
+        self._store = store
 
         # --- Budget / loop controls -----------------------------------------
         # Two independent limits, both counted server-side (never from the
@@ -113,19 +116,39 @@ class PythonRulesBackend:
         # exists to catch a loop of otherwise-ALLOWED calls burning through
         # cost/resources, so it must track real invocations, not the client's
         # self-reported count.
-        principal = user.user_id or "anonymous"
+        principal = json.dumps([user.tenant_id, user.user_id or "anonymous"])
         session_key = f"{principal}\x00{session.session_id}"
-        now = time.monotonic()
-        with self._budget_lock:
-            tracked_step_count = self._session_step_counts.get(session_key, 0) + 1
-            self._session_step_counts[session_key] = tracked_step_count
+        if self._store is None:
+            now = time.monotonic()
+            with self._budget_lock:
+                tracked_step_count = self._session_step_counts.get(session_key, 0) + 1
+                self._session_step_counts[session_key] = tracked_step_count
 
-            window = self._principal_call_times.setdefault(principal, deque())
-            cutoff = now - self._principal_window_seconds
-            while window and window[0] < cutoff:
-                window.popleft()
-            window.append(now)
-            principal_calls = len(window)
+                window = self._principal_call_times.setdefault(principal, deque())
+                cutoff = now - self._principal_window_seconds
+                while window and window[0] < cutoff:
+                    window.popleft()
+                window.append(now)
+                principal_calls = len(window)
+
+        if self._store is not None:
+            def count(existing):
+                state = existing or {"sessions": {}, "calls": []}
+                now_wall = time.time()
+                state["sessions"] = {key: value for key, value in state["sessions"].items()
+                                     if value[1] > now_wall - 86400}
+                if session_key not in state["sessions"] and len(state["sessions"]) >= 10000:
+                    from atlas.state import StateUnavailable
+                    raise StateUnavailable("Principal session limit exceeded")
+                previous = state["sessions"].get(session_key, [0, now_wall])
+                state["sessions"][session_key] = [min(previous[0] + 1, self._session_step_limit + 1), now_wall]
+                state["calls"] = [stamp for stamp in state["calls"] if stamp >= now_wall - self._principal_window_seconds]
+                if len(state["calls"]) <= self._principal_window_limit:
+                    state["calls"].append(now_wall)
+                return state
+            state = self._store.update("budgets", principal, count)
+            tracked_step_count = state["sessions"][session_key][0]
+            principal_calls = len(state["calls"])
 
         if tracked_step_count > self._session_step_limit:
             mapping = taxonomy_mapper.enrich(
@@ -196,7 +219,8 @@ class PythonRulesBackend:
             )
 
         # 3. Step-up human-in-the-loop requirement for sensitive tools
-        if tool in _SENSITIVE_TOOLS and not step_up_verified:
+        if (tool in _SENSITIVE_TOOLS and not step_up_verified
+                and (f"{tool}:execute" in user.scopes or "admin:all" in user.scopes)):
             mapping = taxonomy_mapper.enrich(
                 atlas_id="AML.T0086",
                 owasp_id="ASI03",

@@ -3,6 +3,7 @@ Unit tests for the Model Context Protocol (MCP) security interceptor.
 """
 
 from atlas.proxy.mcp import MCPProxyInterceptor
+from atlas.audit.ledger import AuditLedger
 
 
 def test_mcp_passthrough_non_tool_calls():
@@ -18,8 +19,8 @@ def test_mcp_passthrough_non_tool_calls():
     assert blocked_resp is None
 
 
-def test_mcp_block_destructive_sql_tool_call():
-    interceptor = MCPProxyInterceptor()
+def test_mcp_block_destructive_sql_tool_call(tmp_path):
+    interceptor = MCPProxyInterceptor(audit_ledger=AuditLedger(tmp_path / "audit.jsonl"))
     msg = {
         "jsonrpc": "2.0",
         "id": 42,
@@ -38,8 +39,8 @@ def test_mcp_block_destructive_sql_tool_call():
     assert blocked_resp["error"]["data"]["owasp_category"] == "ASI02"
 
 
-def test_mcp_allow_safe_read_file():
-    interceptor = MCPProxyInterceptor()
+def test_mcp_allow_safe_read_file(tmp_path):
+    interceptor = MCPProxyInterceptor(audit_ledger=AuditLedger(tmp_path / "audit.jsonl"))
     msg = {
         "jsonrpc": "2.0",
         "id": 43,

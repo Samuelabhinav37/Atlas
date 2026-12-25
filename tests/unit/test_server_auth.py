@@ -14,11 +14,24 @@ os.environ.setdefault("ATLAS_UPSTREAM_API_KEY", "test-upstream-key-not-real")
 
 import httpx  # noqa: E402
 import respx  # noqa: E402
+import pytest  # noqa: E402
+from atlas.audit.ledger import AuditLedger  # noqa: E402
+from atlas.auth.step_up import StepUpAuthManager  # noqa: E402
+from atlas.engine.evaluator import PolicyEvaluator  # noqa: E402
+from atlas.proxy import server  # noqa: E402
 from atlas.auth.tokens import issue_user_token, verify_user_token  # noqa: E402
 from atlas.proxy.server import app  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def isolated_gateway_state(monkeypatch, tmp_path):
+    evaluator = PolicyEvaluator()
+    monkeypatch.setattr(server, "audit_ledger", AuditLedger(tmp_path / "audit.jsonl"))
+    monkeypatch.setattr(server, "evaluator", evaluator)
+    monkeypatch.setattr(server, "step_up_manager", StepUpAuthManager(store=evaluator.state_store))
 
 _EVAL_BODY = {
     "agent": {"agent_id": "agent_1", "role": "analyst"},
@@ -519,7 +532,7 @@ def test_session_goal_set_and_critical_drift_denied_end_to_end():
     confirm the real /v1/agent/evaluate endpoint DENYs a critically-drifted
     tool call in that same session -- even for the 'admin' role, which the
     SQL role gate alone would otherwise allow."""
-    token = issue_user_token(user_id="u1", scopes=["sql_query:execute", "chat:completions"])
+    token = issue_user_token(user_id="u1", scopes=["sql_query:execute", "chat:completions"], roles=["admin"])
 
     goal_resp = client.post(
         "/v1/agent/session/goal",

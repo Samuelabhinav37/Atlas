@@ -28,6 +28,7 @@ dependencies = [
 atlas = "atlas.cli:app"
 
 [project.optional-dependencies]
+redis = ["redis>=5,<7"]
 dev = [
   "pytest>=8.4,<9",
   "pytest-asyncio>=0.24,<1",

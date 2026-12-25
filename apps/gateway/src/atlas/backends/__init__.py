@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import os
 
+from atlas.backends.opa import OpaBackend
 from atlas.backends.python_rules import PythonRulesBackend
 from atlas.core.interfaces.policy_backend import PolicyBackend
 from atlas.detectors.deobfuscator import RecursiveDeobfuscator
@@ -21,7 +22,7 @@ from atlas.engine.sql_rewriter import SQLSecurityRewriter
 __all__ = ["PythonRulesBackend", "get_backend"]
 
 _DEFAULT_BACKEND = "python"
-_KNOWN_BACKENDS = ("python",)  # "opa", "cedar" -> milestone 5
+_KNOWN_BACKENDS = ("python", "opa")
 
 
 def get_backend(
@@ -31,6 +32,7 @@ def get_backend(
     deobfuscator: RecursiveDeobfuscator,
     sql_rewriter: SQLSecurityRewriter,
     honeypot_manager: HoneypotManager,
+    store=None,
 ) -> PolicyBackend:
     """Return the configured `PolicyBackend`.
 
@@ -41,13 +43,15 @@ def get_backend(
     """
     resolved = (name or os.environ.get("ATLAS_POLICY_BACKEND") or _DEFAULT_BACKEND).strip().lower()
 
-    if resolved == "python":
-        return PythonRulesBackend(
+    if resolved in _KNOWN_BACKENDS:
+        baseline = PythonRulesBackend(
             semantic_checker=semantic_checker,
             deobfuscator=deobfuscator,
             sql_rewriter=sql_rewriter,
             honeypot_manager=honeypot_manager,
+            store=store,
         )
+        return OpaBackend(baseline) if resolved == "opa" else baseline
 
     raise ValueError(
         f"Unknown ATLAS_POLICY_BACKEND {resolved!r}; known backends: {', '.join(_KNOWN_BACKENDS)}"

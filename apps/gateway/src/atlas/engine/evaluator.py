@@ -6,6 +6,7 @@ Includes Active Deception & Honeypot Trap validation.
 """
 
 import os
+import time
 from typing import Any
 
 from atlas.backends import get_backend
@@ -24,7 +25,9 @@ from atlas.engine.stages.filesystem import FilesystemContainmentStage
 from atlas.engine.stages.network import EgressGuardStage
 from atlas.engine.stages.shell import ShellASTStage
 from atlas.engine.tool_classes import classify_tool
-from atlas.models import AgentIdentity, PolicyDecision, SessionState, UserIdentity
+from atlas.models import AgentIdentity, DecisionOutcome, PolicyDecision, SessionState, UserIdentity
+from atlas.state import StateUnavailable, get_store
+from atlas.telemetry.otlp import export_policy_span
 
 # Re-exported for backward compatibility -- callers historically did
 # `from atlas.engine.evaluator import classify_tool`.
@@ -40,7 +43,7 @@ __all__ = ["PolicyEvaluator", "classify_tool"]
 class PolicyEvaluator:
     """Evaluates agent tool requests against authorization policies, AST inspectors, and auto-rewriters."""
 
-    def __init__(self, workspace_root: str | None = None, policy_backend: str | None = None):
+    def __init__(self, workspace_root: str | None = None, policy_backend: str | None = None, state_store=None):
         # No sensible cross-machine default exists for a sandbox root, so fall back
         # to an explicit env var and then the current working directory rather than
         # hardcoding any one deployment's path.
@@ -49,8 +52,9 @@ class PolicyEvaluator:
         self.shell_inspector = ShellASTInspector()
         self.sql_rewriter = SQLSecurityRewriter(default_limit=100)
         self.honeypot_manager = HoneypotManager()
-        self.canary_engine = CanaryTrapEngine()
-        self.semantic_checker = SemanticInvariantChecker()
+        self.state_store = state_store if state_store is not None else get_store()
+        self.canary_engine = CanaryTrapEngine(store=self.state_store)
+        self.semantic_checker = SemanticInvariantChecker(store=self.state_store)
 
         # Milestone 1: the real evaluation path runs through PolicyPipeline
         # -> pre-stages -> PolicyBackend. The deception traps and the shell /
@@ -65,6 +69,7 @@ class PolicyEvaluator:
             deobfuscator=self.deobfuscator,
             sql_rewriter=self.sql_rewriter,
             honeypot_manager=self.honeypot_manager,
+            store=self.state_store,
         )
         self._pipeline = PolicyPipeline(
             self._backend,
@@ -112,4 +117,11 @@ class PolicyEvaluator:
         """
         call = NormalizedToolCall.from_legacy(tool, args)
         identity = Identity(user=user, agent=agent, step_up_verified=step_up_verified)
-        return self._pipeline.evaluate(call, identity, session)
+        start_ns = time.time_ns()
+        try:
+            decision = self._pipeline.evaluate(call, identity, session)
+        except StateUnavailable:
+            decision = PolicyDecision(outcome=DecisionOutcome.DENY, allowed=False,
+                policy_name="atlas.state.unavailable", reasons=["Security state could not be verified"])
+        export_policy_span(decision, start_ns, time.time_ns())
+        return decision
